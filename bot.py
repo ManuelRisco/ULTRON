@@ -9,6 +9,7 @@ import sys
 import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta
+from typing import Any
 
 import discord
 from discord.ext import commands, tasks
@@ -17,13 +18,11 @@ from dotenv import load_dotenv
 import database
 import intent_router
 from evolution_service import EvolutionService
-from image_gen_service import ImageGenService
+from knowledge_graph import KnowledgeGraphService
 from llm_service import LLMService
 from memory_service import MemoryService
+from ollama_client import close_ollama_session
 from presence_service import PresenceService
-from vision_service import VisionService
-from voice_cloning_service import VoiceCloningService
-from voice_service import VoiceManager
 from web_service import WebService
 
 load_dotenv()
@@ -55,11 +54,14 @@ _TRAILING_VOCATIVE_RE = re.compile(
     r"[\s,!.]*(?:\b(?:por\s+favor|porfa|pls|plis)\b[\s,!.]*)?(?:\b(?:[uú]+l+t+r+[oó]+n+(?:cito|sito|azo|[ií]n|zote)?|ultro)\b[\s,!.]*)?(?:\b(?:por\s+favor|porfa|pls|plis)\b[\s,!.]*)?$",
     re.IGNORECASE,
 )
-_SILENCE_PHRASE_RE = re.compile(
+_SILENCE_DIRECT_RE = re.compile(
     r"\b(?:no\s+hables|no\s+respondas|no\s+contestes|no\s+escribas|deja\s+de\s+hablar|para\s+de\s+hablar|callate|calla|silencio|shh+|solo\s+lee|lee\s+no\s*mas|solo\s+escucha|escucha\s+no\s*mas|quedate\s+callado|muteate|silenciate)\b"
 )
+_SILENCE_UNAMBIGUOUS_RE = re.compile(
+    r"\b(?:solo\s+lee|lee\s+no\s*mas|solo\s+escucha|escucha\s+no\s*mas|muteate|silenciate)\b"
+)
 _UNMUTE_PHRASE_RE = re.compile(
-    r"\b(?:ya\s+puedes\s+hablar|puedes\s+hablar|vuelve\s+a\s+hablar|habla\s+(?:ya|de\s+nuevo|otra\s+vez|no\s*mas)|despierta|desmuteate)\b"
+    r"\b(?:ya\s+puedes\s+hablar|puedes\s+hablar|vuelve\s+a\s+hablar|habla(?:me)?(?:\s+(?:ya|de\s+nuevo|otra\s+vez|no\s*mas))?|responde(?:me)?|contesta(?:me)?|despierta|desmuteate)\b"
 )
 _TEXT_SPEAK_IN_VOICE_RE = re.compile(
     r"^(?:habla(?:me|nos)?(?:\s+(?:ahora|ya|algo|en\s+voz))?|di\s+algo|saluda(?:nos)?|presentate)$"
@@ -91,6 +93,115 @@ _FILLER_ONLY_RE = re.compile(
     r"^(?:j+a+j+[ja]*|x+d+|lol|lmao|ok(?:ay)?|si+|sí+|no+|ya+|f+|gg+|wdym|wtf|bro+|bruh|mano+|causa+|[?.!,…\s]+)+$",
     re.IGNORECASE,
 )
+_VOICE_INTENTS = frozenset(
+    {
+        "voice_join",
+        "voice_leave",
+        "voice_mode",
+        "voice_train_start",
+        "voice_train_confirm",
+        "voice_train_cancel",
+        "voice_use_profile",
+        "voice_use_default",
+        "voice_list",
+        "voice_delete_self",
+    }
+)
+_EXPLICIT_VOICE_HINT_RE = re.compile(
+    r"\b(?:voz|voces|llamada|call|vc|clon\w*|entrena\w*\s+(?:mi\s+|la\s+|una\s+)?voz|audio|micro)\b",
+    re.IGNORECASE,
+)
+_PURE_NOISE_RE = re.compile(
+    r"^(?:j+a+j+[ja]*|h+a+h+[ha]*|x+d+|lol|lmao|f+|gg+|wtf|[?.!,…\s]+)+$",
+    re.IGNORECASE,
+)
+_LEADING_CALL_PREFIX_RE = re.compile(
+    r"^(?:(?:oye|ey|hey|hola|oe|che|weon|wn|wena|bro|mano|causa)\s+)?([a-z0-9_]{3,24})\b",
+    re.IGNORECASE,
+)
+_COMMON_NON_NAME_WORDS = frozenset(
+    {
+        "que",
+        "como",
+        "cuando",
+        "donde",
+        "quien",
+        "cual",
+        "porque",
+        "pero",
+        "para",
+        "por",
+        "con",
+        "sin",
+        "una",
+        "uno",
+        "unos",
+        "unas",
+        "los",
+        "las",
+        "del",
+        "este",
+        "esta",
+        "esto",
+        "eso",
+        "esa",
+        "ese",
+        "aqui",
+        "alla",
+        "ahi",
+        "bien",
+        "mal",
+        "mas",
+        "muy",
+        "asi",
+        "todo",
+        "nada",
+        "algo",
+        "alguien",
+        "nadie",
+        "ahora",
+        "hoy",
+        "ayer",
+        "manana",
+        "siempre",
+        "nunca",
+        "tambien",
+        "tampoco",
+        "entonces",
+        "bueno",
+        "claro",
+        "obvio",
+        "creo",
+        "sabes",
+        "dime",
+        "cuenta",
+        "explica",
+        "habla",
+        "mira",
+        "escucha",
+        "jaja",
+        "jajaja",
+        "hola",
+        "oye",
+        "bro",
+        "mano",
+        "causa",
+        "amigo",
+        "gente",
+        "chicos",
+        "todos",
+        "bot",
+        "ultron",
+        "ultro",
+    }
+)
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on", "si", "sí")
 
 MODE_ALIASES = {
     "siempre": "always",
@@ -184,6 +295,47 @@ def _is_filler_message(text: str) -> bool:
     return bool(_FILLER_ONLY_RE.match(stripped))
 
 
+def _is_pure_noise_message(text: str) -> bool:
+    stripped = (text or "").strip()
+    if len(stripped) < 2:
+        return True
+    return bool(_PURE_NOISE_RE.match(stripped))
+
+
+def _is_addressed_to_another_member(
+    cleaned_content: str,
+    guild: discord.Guild | None,
+    author_id: int,
+    bot_user_id: int | None,
+) -> bool:
+    if guild is None:
+        return False
+    norm = _normalize_intent_text(cleaned_content)
+    if not norm:
+        return False
+    m_lead = _LEADING_CALL_PREFIX_RE.match(norm)
+    if not m_lead:
+        return False
+    token = m_lead.group(1).lower()
+    if not token or token in _COMMON_NON_NAME_WORDS or _ULTRON_WAKE_RE.search(token):
+        return False
+
+    other_name_tokens: set[str] = set()
+    for member in guild.members:
+        if member.bot or member.id == author_id or (bot_user_id is not None and member.id == bot_user_id):
+            continue
+        for candidate in (getattr(member, "display_name", ""), getattr(member, "name", "")):
+            cand_norm = _normalize_intent_text(candidate)
+            if not cand_norm:
+                continue
+            parts = cand_norm.split()
+            for tok in (cand_norm, parts[0] if parts else ""):
+                if len(tok) >= 3 and tok not in _COMMON_NON_NAME_WORDS:
+                    other_name_tokens.add(tok)
+
+    return token in other_name_tokens
+
+
 def _is_within_proactive_hours(hour: int, start_hour: int, end_hour: int) -> bool:
     if start_hour == end_hour:
         return True
@@ -205,18 +357,18 @@ def is_silence_request_for_bot(
     has_other_mentions: bool,
     channel_speaking: bool,
 ) -> bool:
-    """Detecta si piden a Ultron que se calle y solo lea el chat."""
+    """Detecta si piden a Ultron que se calle sin falsos positivos por 'shhh' o 'calla' entre humanos."""
     norm = _normalize_intent_text(cleaned_content)
     if not norm or _NEGATED_SILENCE_RE.search(norm) or _UNMUTE_PHRASE_RE.search(norm):
         return False
-    if not _SILENCE_PHRASE_RE.search(norm):
+    if not _SILENCE_DIRECT_RE.search(norm):
         return False
 
     refs_bot = bool(_BOT_REF_RE.search(norm))
     if is_mentioned or is_reply_to_bot or refs_bot:
         return True
     if channel_speaking and not has_other_mentions and len(norm) <= 65:
-        return True
+        return bool(_SILENCE_UNAMBIGUOUS_RE.search(norm))
     return False
 
 
@@ -314,22 +466,55 @@ class UltronBot(commands.Bot):
             os.getenv("ENABLE_PRESENCE_INTENT", "true").strip().lower()
             in ("1", "true", "yes", "on")
         )
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(command_prefix="!", intents=intents, max_messages=250)
+
+        self.vision_enabled = _env_flag("VISION_ENABLED", False)
+        self.image_gen_enabled = _env_flag("IMAGE_GEN_ENABLED", False)
+        self.voice_enabled = _env_flag("VOICE_ENABLED", True)
+        self.smart_followup_enabled = _env_flag("SMART_FOLLOWUP_ENABLED", True)
+        self.smart_followup_window_seconds = max(
+            30, int(os.getenv("SMART_FOLLOWUP_WINDOW_SECONDS", "180") or 180)
+        )
 
         self.memory = MemoryService()
-        self.llm = LLMService(memory_service=self.memory)
-        self.vision = VisionService()
-        self.image_gen = ImageGenService()
         self.web = WebService()
+        self.kg = KnowledgeGraphService()
+        self.llm = LLMService(
+            memory_service=self.memory,
+            web_service=self.web,
+            knowledge_graph=self.kg,
+        )
+
+        self.vision: Any = None
+        if self.vision_enabled:
+            from vision_service import VisionService
+
+            self.vision = VisionService()
+
+        self.image_gen: Any = None
+        if self.image_gen_enabled:
+            from image_gen_service import ImageGenService
+
+            self.image_gen = ImageGenService()
+
         self.evolution = EvolutionService(client=self.llm.client, model=self.llm.model)
         self.presence = PresenceService()
-        self.voice_cloning = VoiceCloningService()
-        self.voice_manager = VoiceManager(
-            bot=self,
-            voice_cloning=self.voice_cloning,
-            presence=self.presence,
-            llm=self.llm,
-        )
+
+        self.voice_cloning: Any = None
+        self.voice_manager: Any = None
+        if self.voice_enabled:
+            from voice_cloning_service import VoiceCloningService
+            from voice_service import VoiceManager
+
+            self.voice_cloning = VoiceCloningService()
+            self.voice_manager = VoiceManager(
+                bot=self,
+                voice_cloning=self.voice_cloning,
+                presence=self.presence,
+                llm=self.llm,
+            )
+
+        self._channel_followup: dict[int, dict[str, Any]] = {}
         self.channel_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.background_tasks: set[asyncio.Task] = set()
 
@@ -339,16 +524,20 @@ class UltronBot(commands.Bot):
             self.proactive_loop.start()
         if not self.evolution_loop.is_running():
             self.evolution_loop.start()
-        if not self.voice_cleanup_loop.is_running():
-            self.voice_cleanup_loop.start()
+        if self.voice_enabled and self.voice_cloning is not None:
+            if not self.voice_cleanup_loop.is_running():
+                self.voice_cleanup_loop.start()
         logger.info(
-            "Pool PostgreSQL listo. Chat: %s | Embeddings: %s | Visión: %s | Imagen: %s | Presencia: %s | Voz STT: %s",
+            "Pool PostgreSQL listo. Chat: %s | Embeddings: %s | Visión: %s | Imagen: %s | Voz: %s | Web: %s | Presencia: %s | Seguimiento: %s (%ds)",
             self.llm.model,
             self.memory.embed_model,
-            self.vision.model,
-            self.image_gen.model_id,
+            self.vision.model if self.vision is not None else "OFF",
+            self.image_gen.model_id if self.image_gen is not None else "OFF",
+            self.voice_cloning.whisper_model_name if self.voice_cloning is not None else "OFF",
+            "ON (auto-verificación + BD)" if (self.web.enabled and self.web.auto_verify_enabled) else ("ON" if self.web.enabled else "OFF"),
             "ON" if self.intents.presences else "OFF",
-            self.voice_cloning.whisper_model_name,
+            "ON" if self.smart_followup_enabled else "OFF",
+            self.smart_followup_window_seconds,
         )
 
     async def close(self) -> None:
@@ -365,11 +554,15 @@ class UltronBot(commands.Bot):
         if self.background_tasks:
             await asyncio.gather(*self.background_tasks, return_exceptions=True)
 
-        await self.voice_manager.close_all()
-        await self.voice_cloning.unload_xtts()
+        if self.voice_manager is not None:
+            await self.voice_manager.close_all()
+        if self.voice_cloning is not None:
+            await self.voice_cloning.unload_xtts()
+            await self.voice_cloning.unload_whisper()
         await self.evolution.close()
         await self.llm.close()
         await self.memory.close()
+        await close_ollama_session()
         await asyncio.to_thread(database.close_pool)
         await super().close()
 
@@ -384,12 +577,16 @@ class UltronBot(commands.Bot):
         discord_user_id: int,
         display_name: str,
         message_content: str,
+        guild_id: int | None = None,
+        guild_members: list[Any] | None = None,
     ) -> None:
         self._track_task(
             self.llm.extract_and_save_facts(
                 discord_user_id=discord_user_id,
                 display_name=display_name,
                 message_content=message_content,
+                guild_id=guild_id,
+                guild_members=guild_members,
             )
         )
 
@@ -402,7 +599,7 @@ class UltronBot(commands.Bot):
         if (
             self.memory.is_channel_busy(channel_id)
             or self.memory.is_background_consolidation_busy()
-            or self.voice_manager.has_active_voice_connections()
+            or (self.voice_manager is not None and self.voice_manager.has_active_voice_connections())
         ):
             return
 
@@ -410,7 +607,7 @@ class UltronBot(commands.Bot):
             if (
                 self.memory.is_channel_busy(channel_id)
                 or self.memory.is_background_consolidation_busy()
-                or self.voice_manager.has_active_voice_connections()
+                or (self.voice_manager is not None and self.voice_manager.has_active_voice_connections())
             ):
                 return
             async with self.memory._bg_consolidation_lock:
@@ -463,22 +660,107 @@ class UltronBot(commands.Bot):
 
         self._track_task(_runner())
 
-    async def _is_reply_to_me(self, message: discord.Message) -> bool:
+    def record_bot_turn(
+        self,
+        channel_id: int,
+        target_user_id: int | None,
+        bot_text: str,
+    ) -> None:
+        now = datetime.now()
+        entry = self._channel_followup.get(channel_id)
+        if not entry:
+            entry = {
+                "last_bot_at": now,
+                "last_bot_text": bot_text or "",
+                "bot_asked_question": "?" in (bot_text or ""),
+                "interlocutors": {},
+                "non_bot_streak": 0,
+            }
+            self._channel_followup[channel_id] = entry
+        else:
+            entry["last_bot_at"] = now
+            entry["last_bot_text"] = bot_text or ""
+            entry["bot_asked_question"] = "?" in (bot_text or "")
+            entry["non_bot_streak"] = 0
+
+        if target_user_id is not None:
+            interlocutors: dict[int, datetime] = entry["interlocutors"]
+            cutoff = now - timedelta(seconds=self.smart_followup_window_seconds * 2)
+            for uid, seen_at in list(interlocutors.items()):
+                if seen_at < cutoff:
+                    interlocutors.pop(uid, None)
+            interlocutors[target_user_id] = now
+
+    def record_non_bot_human_turn(
+        self,
+        channel_id: int,
+        author_id: int,
+        switched_to_human: bool = False,
+    ) -> None:
+        entry = self._channel_followup.get(channel_id)
+        if not entry:
+            return
+        if switched_to_human:
+            entry["non_bot_streak"] = int(entry.get("non_bot_streak") or 0) + 2
+        else:
+            entry["non_bot_streak"] = int(entry.get("non_bot_streak") or 0) + 1
+        if entry["non_bot_streak"] >= 3:
+            self._channel_followup.pop(channel_id, None)
+
+    def clear_channel_followup(self, channel_id: int) -> None:
+        self._channel_followup.pop(channel_id, None)
+
+    def get_followup_state(
+        self,
+        channel_id: int,
+        author_id: int,
+    ) -> dict[str, Any] | None:
+        if not self.smart_followup_enabled:
+            return None
+        entry = self._channel_followup.get(channel_id)
+        if not entry:
+            return None
+        last_bot_at = entry.get("last_bot_at")
+        if not isinstance(last_bot_at, datetime):
+            self._channel_followup.pop(channel_id, None)
+            return None
+        elapsed = (datetime.now() - last_bot_at).total_seconds()
+        if elapsed < 0 or elapsed > self.smart_followup_window_seconds:
+            self._channel_followup.pop(channel_id, None)
+            return None
+        interlocutors: dict[int, datetime] = entry.get("interlocutors") or {}
+        same_user_at = interlocutors.get(author_id)
+        same_user = bool(
+            isinstance(same_user_at, datetime)
+            and (datetime.now() - same_user_at).total_seconds() <= self.smart_followup_window_seconds
+        )
+        return {
+            "seconds_since_bot": elapsed,
+            "same_user": same_user,
+            "bot_asked_question": bool(entry.get("bot_asked_question")),
+            "last_bot_text": str(entry.get("last_bot_text") or ""),
+            "non_bot_streak": int(entry.get("non_bot_streak") or 0),
+        }
+
+    async def _get_reply_target_kind(self, message: discord.Message) -> str:
         if self.user is None or message.reference is None:
-            return False
+            return "none"
 
         resolved = message.reference.resolved
         if isinstance(resolved, discord.Message):
-            return resolved.author.id == self.user.id
+            return "bot" if resolved.author.id == self.user.id else "human"
 
         if message.reference.message_id is None:
-            return False
+            return "none"
 
         try:
             ref_msg = await message.channel.fetch_message(message.reference.message_id)
-            return ref_msg.author.id == self.user.id
+            return "bot" if ref_msg.author.id == self.user.id else "human"
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
-            return False
+            return "none"
+
+    async def _is_reply_to_me(self, message: discord.Message) -> bool:
+        return (await self._get_reply_target_kind(message)) == "bot"
 
     @tasks.loop(minutes=5)
     async def proactive_loop(self) -> None:
@@ -557,6 +839,7 @@ class UltronBot(commands.Bot):
                         await asyncio.to_thread(
                             database.touch_channel_bot_activity, ch_id, True
                         )
+                        self.record_bot_turn(ch_id, None, text)
                         logger.info("Mensaje proactivo enviado en #%s (%s)", channel.name, ch_id)
             except Exception:
                 logger.exception("Error enviando mensaje proactivo en canal %s", ch_id)
@@ -587,7 +870,9 @@ class UltronBot(commands.Bot):
 
     @tasks.loop(minutes=2)
     async def voice_cleanup_loop(self) -> None:
-        await self.voice_cloning.unload_xtts_if_idle()
+        if self.voice_cloning is not None:
+            await self.voice_cloning.unload_xtts_if_idle()
+            await self.voice_cloning.unload_whisper_if_idle()
 
     @voice_cleanup_loop.before_loop
     async def before_voice_cleanup_loop(self) -> None:
@@ -844,14 +1129,17 @@ async def _build_estado_text(channel_id: int, guild_id: int | None) -> str:
     stats = await asyncio.to_thread(database.get_channel_stats, channel_id, guild_id)
     profile = await asyncio.to_thread(database.get_channel_profile, channel_id)
     start_h, end_h = await asyncio.to_thread(database.get_proactive_hours)
-    active_voice_uid = await asyncio.to_thread(database.get_active_voice_profile_user_id)
+    if not bot.voice_enabled or bot.voice_cloning is None:
+        voice_label = "OFF (modo ligero solo texto)"
+    else:
+        active_voice_uid = await asyncio.to_thread(database.get_active_voice_profile_user_id)
+        active_prof = (
+            await asyncio.to_thread(database.get_voice_profile, active_voice_uid)
+            if active_voice_uid
+            else None
+        )
+        voice_label = active_prof["display_name"] if active_prof else f"Ultron normal ({bot.voice_cloning.default_voice})"
     voice_mode = await asyncio.to_thread(database.get_voice_reply_mode)
-    active_prof = (
-        await asyncio.to_thread(database.get_voice_profile, active_voice_uid)
-        if active_voice_uid
-        else None
-    )
-    voice_label = active_prof["display_name"] if active_prof else f"Ultron normal ({bot.voice_cloning.default_voice})"
 
     if cfg:
         mode_lbl = MODE_LABELS_ES.get(cfg["mode"], cfg["mode"])
@@ -880,9 +1168,15 @@ async def _build_estado_text(channel_id: int, guild_id: int | None) -> str:
         f"- Mensajes guardados aquí: `{stats['channel_messages']}` (pendientes: `{stats['unconsolidated_messages']}`)\n"
         f"- Episodios (`memory_episodes`): `{stats['channel_episodes']}` | Perfil: {profile_status}\n"
         f"- Datos (`user_facts`): `{stats['total_user_facts']}` | Lore (`server_lore`): `{stats['guild_lore_count']}`\n"
+        f"- Red de conocimientos (`kg_nodes`/`kg_edges`/`alias`): `{stats['kg_nodes_count']}` / `{stats['kg_edges_count']}` / `{stats['user_aliases_count']}`\n"
+        f"- Conocimiento web (`web_knowledge`): `{stats['web_knowledge_count']}` | Auto-búsqueda: `{'ON' if (bot.web.enabled and bot.web.auto_verify_enabled) else 'OFF'}`\n"
         f"- Ejemplos (`training_examples`): `{stats['training_examples_count']}` | Perfiles: `{stats['user_profiles_count']}`\n"
         f"- Personalidad v`{stats['personality_version']}` (ánimo: _{stats['current_mood']}_, pensamientos: `{stats['thoughts_count']}`)\n"
-        f"- Voz activa: **{voice_label}** | Modo llamada: `{voice_mode}` | Presence Intent: `{'ON' if bot.intents.presences else 'OFF'}`"
+        f"- Visión: `{'ON (' + bot.vision.model + ')' if bot.vision is not None else 'OFF'}` | "
+        f"Imagen: `{'ON (' + bot.image_gen.model_id + ')' if bot.image_gen is not None else 'OFF'}` | "
+        f"Voz: **{voice_label}** (`{voice_mode}`)\n"
+        f"- Seguimiento inteligente: `{'ON (' + str(bot.smart_followup_window_seconds) + 's)' if bot.smart_followup_enabled else 'OFF'}` | "
+        f"Presence Intent: `{'ON' if bot.intents.presences else 'OFF'}`"
     )
 
 
@@ -910,6 +1204,45 @@ async def _build_evolucion_text() -> str:
     return "\n".join(lines)
 
 
+async def _build_web_knowledge_text(guild_id: int | None, query: str = "") -> str:
+    clean_q = (query or "").strip()
+    if clean_q:
+        items = await bot.memory.retrieve_web_knowledge(
+            guild_id, clean_q, top_k=6, min_score=0.22
+        )
+        if not items:
+            return f"No tengo conocimiento web guardado todavía sobre `{clean_q}`."
+        lines = [f"**Conocimiento web guardado para:** `{clean_q}`"]
+        for item in items:
+            dt = item.get("updated_at")
+            dt_str = dt.strftime("%Y-%m-%d") if isinstance(dt, datetime) else "web"
+            srcs = item.get("source_urls") or []
+            src_hint = f" — [fuente]({srcs[0]})" if srcs else ""
+            lines.append(
+                f"- `#{item['id']}` `[{dt_str}]` (score `{item['score']:.2f}`, enriquecido `{item['times_enriched']}x`) "
+                f"**{item['topic']}**: {item['summary']}{src_hint}"
+            )
+            if item.get("key_facts"):
+                lines.append(f"  _Claves_: {item['key_facts']}")
+        return "\n".join(lines)
+
+    items = await asyncio.to_thread(database.list_web_knowledge, guild_id, 12)
+    if not items:
+        return (
+            "Todavía no he guardado investigaciones web en PostgreSQL. "
+            "Pregúntame algo o dime `ultron busca ...` para empezar a llenar esa base."
+        )
+    lines = ["**Conocimiento web aprendido en PostgreSQL:**"]
+    for item in items:
+        dt = item.get("updated_at")
+        dt_str = dt.strftime("%Y-%m-%d") if isinstance(dt, datetime) else "web"
+        lines.append(
+            f"- `#{item['id']}` `[{dt_str}]` `{item['category']}` (`{item['times_enriched']}x`) "
+            f"**{item['topic']}** — {item['summary'][:240]}"
+        )
+    return "\n".join(lines)
+
+
 async def handle_natural_intent(
     intent_data: dict[str, Any],
     *,
@@ -918,6 +1251,8 @@ async def handle_natural_intent(
     author: discord.Member | discord.User,
     mentions: list[discord.Member | discord.User] | None = None,
     from_voice: bool = False,
+    addressed_directly: bool = True,
+    raw_text: str = "",
 ) -> bool:
     """Ejecuta intenciones naturales (voz, clonación, juegos/estados, memoria y admin) sin `!`."""
     kind = intent_data.get("intent")
@@ -926,9 +1261,36 @@ async def handle_natural_intent(
     async def _reply(text: str, *, speak_in_voice: bool = False) -> None:
         if text_channel is not None:
             await send_chunked_channel(text_channel, text)
-        if (from_voice or speak_in_voice) and guild is not None:
+        if (
+            (from_voice or speak_in_voice)
+            and guild is not None
+            and bot.voice_enabled
+            and bot.voice_manager is not None
+        ):
             if bot.voice_manager.get_active_voice_channel_id(guild.id) is not None:
                 await bot.voice_manager.speak(guild.id, text)
+
+    if kind in _VOICE_INTENTS and (
+        not bot.voice_enabled or bot.voice_manager is None or bot.voice_cloning is None
+    ):
+        if addressed_directly and (
+            kind not in ("voice_join", "voice_leave")
+            or _EXPLICIT_VOICE_HINT_RE.search(raw_text or "")
+        ):
+            await _reply(
+                "El módulo de voz está deshabilitado por ahora (modo ligero). "
+                "Puedes reactivarlo en `.env` con `VOICE_ENABLED=true`."
+            )
+            return True
+        return False
+
+    if (
+        kind in ("voice_join", "voice_leave")
+        and not from_voice
+        and not addressed_directly
+        and not _EXPLICIT_VOICE_HINT_RE.search(raw_text or "")
+    ):
+        return False
 
     if kind == "voice_join":
         if guild is None:
@@ -1158,17 +1520,144 @@ async def handle_natural_intent(
         return True
 
     if kind == "remember_fact":
-        target_member = _resolve_member_in_guild(guild, None, mentions)
-        target_user = target_member or author
+        guild_id = guild.id if guild else None
+        g_members = list(guild.members) if guild else None
         fact = str(intent_data.get("fact") or "").strip()
-        await asyncio.to_thread(
-            database.upsert_user, target_user.id, target_user.name, target_user.display_name
-        )
-        fact_id = await asyncio.to_thread(database.add_user_fact, target_user.id, fact, "manual")
-        if fact_id is None:
-            await _reply(f"Ya tenía guardado algo prácticamente igual sobre **{target_user.display_name}**.")
+        target_member = _resolve_member_in_guild(guild, None, mentions)
+        target_uid: int | None = None
+        target_name = author.display_name
+
+        if target_member is not None:
+            target_uid = int(target_member.id)
+            target_name = target_member.display_name
+            await asyncio.to_thread(
+                database.upsert_user, target_uid, target_member.name, target_name
+            )
         else:
-            await _reply(f"Anotado para **{target_user.display_name}** (recuerdo `#{fact_id}`): _{fact}_")
+            ent = await asyncio.to_thread(
+                bot.kg.resolve_entities_in_text, guild_id, fact, g_members
+            )
+            matched_uids = ent.get("user_ids") or []
+            if len(matched_uids) == 1:
+                target_uid = int(matched_uids[0])
+                m_obj = guild.get_member(target_uid) if guild else None
+                if m_obj is not None:
+                    target_name = m_obj.display_name
+                    await asyncio.to_thread(
+                        database.upsert_user, target_uid, m_obj.name, target_name
+                    )
+                else:
+                    names = ent.get("matched_names") or []
+                    target_name = names[0] if names else str(target_uid)
+            else:
+                target_uid = int(author.id)
+                await asyncio.to_thread(
+                    database.upsert_user, target_uid, author.name, author.display_name
+                )
+
+        fact_id = await asyncio.to_thread(database.add_user_fact, target_uid, fact, "manual")
+        await asyncio.to_thread(
+            database.upsert_kg_edge,
+            guild_id,
+            target_name,
+            "dato_confirmado",
+            fact[:120],
+            source_type="person",
+            target_type="concept",
+            source_user_id=target_uid,
+            evidence=fact[:240],
+            confidence=0.98,
+            source="manual",
+        )
+        bot.kg.invalidate_cache(guild_id)
+        if fact_id is None:
+            await _reply(f"Ya tenía anotado esto y lo reafirmé para **{target_name}**: _{fact}_")
+        else:
+            await _reply(f"Anotado para **{target_name}** (recuerdo `#{fact_id}` y en mi red): _{fact}_")
+        return True
+
+    if kind == "link_identity":
+        guild_id = guild.id if guild else None
+        g_members = list(guild.members) if guild else None
+        alias_val = str(intent_data.get("alias") or "").strip()
+        alias_type = str(intent_data.get("alias_type") or "nickname")
+        target_uid: int | None = None
+        target_name = author.display_name
+
+        if intent_data.get("target_self"):
+            target_uid = int(author.id)
+            await asyncio.to_thread(
+                database.upsert_user, target_uid, author.name, author.display_name
+            )
+        else:
+            t_member = _resolve_member_in_guild(
+                guild, intent_data.get("target_query"), mentions
+            )
+            if t_member is not None:
+                target_uid = int(t_member.id)
+                target_name = t_member.display_name
+                await asyncio.to_thread(
+                    database.upsert_user, target_uid, t_member.name, target_name
+                )
+            elif intent_data.get("target_query"):
+                resolved_u = await asyncio.to_thread(
+                    bot.kg.resolve_single_user,
+                    guild_id,
+                    str(intent_data["target_query"]),
+                    g_members,
+                )
+                if resolved_u is not None:
+                    target_uid = int(resolved_u["discord_user_id"])
+                    target_name = str(
+                        resolved_u.get("display_name") or resolved_u.get("username") or target_uid
+                    )
+
+        if target_uid is None or not alias_val:
+            await _reply("No encontré exactamente a qué usuario del servidor te refieres para enlazar ese apodo.")
+            return True
+
+        await asyncio.to_thread(
+            database.upsert_kg_node, guild_id, target_name, "person", target_uid, None, None
+        )
+        await asyncio.to_thread(
+            database.add_user_alias, guild_id, target_uid, alias_val, alias_type, "manual"
+        )
+        bot.kg.invalidate_cache(guild_id)
+        await _reply(f"Listo: ahora sé que **{alias_val}** es **{target_name}** (guardado en identidades).")
+        return True
+
+    if kind == "who_is":
+        guild_id = guild.id if guild else None
+        g_members = list(guild.members) if guild else None
+        t_query = str(intent_data.get("target_query") or "").strip()
+        if not t_query:
+            return False
+        resolved_u = await asyncio.to_thread(
+            bot.kg.resolve_single_user, guild_id, t_query, g_members
+        )
+        ent = (
+            await asyncio.to_thread(
+                bot.kg.resolve_entities_in_text, guild_id, t_query, g_members
+            )
+            if resolved_u is None
+            else {"user_ids": [int(resolved_u["discord_user_id"])], "node_ids": []}
+        )
+        if not resolved_u and not (ent.get("user_ids") or ent.get("node_ids")):
+            # No es miembro ni nodo del servidor: deja que el LLM + búsqueda web responda
+            return False
+        dossier = await asyncio.to_thread(
+            bot.kg.format_entity_dossier, guild_id, t_query, g_members
+        )
+        await _reply(dossier, speak_in_voice=from_voice)
+        return True
+
+    if kind == "kg_overview":
+        guild_id = guild.id if guild else None
+        g_members = list(guild.members) if guild else None
+        overview = await asyncio.to_thread(
+            bot.kg.format_entity_dossier, guild_id, "", g_members
+        )
+        await _reply(overview, speak_in_voice=from_voice)
         return True
 
     if kind == "teach_example":
@@ -1217,6 +1706,11 @@ async def handle_natural_intent(
         await _reply(st_txt)
         return True
 
+    if kind == "web_knowledge_list":
+        wk_txt = await _build_web_knowledge_text(guild.id if guild else None)
+        await _reply(wk_txt, speak_in_voice=from_voice)
+        return True
+
     return False
 
 
@@ -1236,7 +1730,8 @@ async def _handle_voice_intent_dispatch(
     )
 
 
-bot.voice_manager.intent_callback = _handle_voice_intent_dispatch
+if bot.voice_manager is not None:
+    bot.voice_manager.intent_callback = _handle_voice_intent_dispatch
 
 
 @bot.event
@@ -1248,6 +1743,16 @@ async def on_ready() -> None:
             await bot.presence.sync_guild_on_ready(guild)
         except Exception:
             logger.exception("Error sincronizando presencia/voz inicial en %s", guild.name)
+        try:
+            boot_stats = await asyncio.to_thread(bot.kg.bootstrap_from_existing_db, guild.id)
+            logger.info(
+                "Red de conocimientos inicializada en %s: %d nodos persona, %d alias nuevos.",
+                guild.name,
+                boot_stats.get("nodes", 0),
+                boot_stats.get("aliases", 0),
+            )
+        except Exception:
+            logger.exception("Error inicializando red de conocimientos en %s", guild.name)
 
 
 @bot.event
@@ -1306,7 +1811,9 @@ async def on_message(message: discord.Message) -> None:
         return
 
     is_mentioned = bot.user in message.mentions
-    is_reply_to_bot = await bot._is_reply_to_me(message)
+    reply_target = await bot._get_reply_target_kind(message)
+    is_reply_to_bot = reply_target == "bot"
+    is_reply_to_other_human = reply_target == "human"
     channel_cfg = await asyncio.to_thread(
         database.get_channel_settings, message.channel.id
     )
@@ -1317,8 +1824,10 @@ async def on_message(message: discord.Message) -> None:
 
     cleaned_content = clean_discord_content(message, bot.user)
     guild_id = message.guild.id if message.guild else None
-    pending_sess = bot.voice_manager.get_pending_training_for_user(
-        guild_id, message.author.id
+    pending_sess = (
+        bot.voice_manager.get_pending_training_for_user(guild_id, message.author.id)
+        if (bot.voice_enabled and bot.voice_manager is not None)
+        else None
     )
     pending_consent_for_author = bool(
         pending_sess and pending_sess.state == "awaiting_consent"
@@ -1343,12 +1852,19 @@ async def on_message(message: discord.Message) -> None:
         or (pend_intent is not None)
     )
 
+    followup_state = (
+        None
+        if mode == "listen"
+        else bot.get_followup_state(message.channel.id, message.author.id)
+    )
+    has_active_followup = followup_state is not None
+
     silence_requested = is_silence_request_for_bot(
         cleaned_content,
         is_mentioned=is_mentioned,
         is_reply_to_bot=is_reply_to_bot,
         has_other_mentions=has_other_mentions,
-        channel_speaking=channel_speaking,
+        channel_speaking=(channel_speaking or has_active_followup),
     )
     unmute_requested = is_unmute_request_for_bot(
         cleaned_content,
@@ -1358,6 +1874,7 @@ async def on_message(message: discord.Message) -> None:
 
     should_listen = (
         addressed_directly
+        or has_active_followup
         or (enabled and mode in ("always", "spontaneous", "listen"))
         or silence_requested
         or unmute_requested
@@ -1365,8 +1882,10 @@ async def on_message(message: discord.Message) -> None:
     if not should_listen:
         return
 
-    has_direct_images = any(
-        bot.vision.is_image_attachment(att) for att in (message.attachments or [])
+    has_direct_images = bool(
+        bot.vision_enabled
+        and bot.vision is not None
+        and any(bot.vision.is_image_attachment(att) for att in (message.attachments or []))
     )
 
     if not cleaned_content and not has_direct_images:
@@ -1399,7 +1918,11 @@ async def on_message(message: discord.Message) -> None:
 
             stored_content = cleaned_content
             should_analyze_ref_image = addressed_directly and message.reference is not None
-            if has_direct_images or should_analyze_ref_image:
+            if (
+                bot.vision_enabled
+                and bot.vision is not None
+                and (has_direct_images or should_analyze_ref_image)
+            ):
                 image_descs = await bot.vision.analyze_discord_message_images(
                     message,
                     user_hint=cleaned_content,
@@ -1424,6 +1947,7 @@ async def on_message(message: discord.Message) -> None:
             )
 
             should_reply = False
+            smart_addressed = False
             if silence_requested:
                 await asyncio.to_thread(
                     database.set_channel_mode, message.channel.id, "listen", True
@@ -1431,6 +1955,7 @@ async def on_message(message: discord.Message) -> None:
                 await asyncio.to_thread(
                     database.set_channel_proactive, message.channel.id, False, None
                 )
+                bot.clear_channel_followup(message.channel.id)
                 try:
                     await message.add_reaction("🤐")
                 except discord.HTTPException:
@@ -1444,19 +1969,114 @@ async def on_message(message: discord.Message) -> None:
                 should_reply = True
             elif enabled and mode == "always":
                 should_reply = True
-            elif enabled and mode == "spontaneous" and channel_cfg is not None:
-                should_reply = await _should_reply_spontaneously(
-                    message.channel.id, channel_cfg, stored_content
+            elif mode != "listen":
+                addressed_to_other_human = (
+                    has_other_mentions
+                    or is_reply_to_other_human
+                    or _is_addressed_to_another_member(
+                        cleaned_content,
+                        message.guild,
+                        message.author.id,
+                        bot.user.id,
+                    )
                 )
+                if addressed_to_other_human:
+                    if has_active_followup:
+                        bot.record_non_bot_human_turn(
+                            message.channel.id,
+                            message.author.id,
+                            switched_to_human=True,
+                        )
+                elif bot.smart_followup_enabled and not _is_pure_noise_message(cleaned_content):
+                    should_run_classifier = has_active_followup or (
+                        enabled
+                        and mode == "spontaneous"
+                        and len(cleaned_content.strip()) >= 6
+                    )
+                    if should_run_classifier:
+                        recent_msgs = await asyncio.to_thread(
+                            database.get_recent_messages, message.channel.id, 9
+                        )
+                        prior_msgs = list(recent_msgs)
+                        if prior_msgs:
+                            tail = prior_msgs[-1]
+                            if (
+                                tail.get("discord_message_id") == message.id
+                                or (
+                                    tail.get("role") == "user"
+                                    and tail.get("discord_user_id") == message.author.id
+                                    and (tail.get("content") or "").strip() == stored_content.strip()
+                                )
+                            ):
+                                prior_msgs = prior_msgs[:-1]
+
+                        other_members = list(
+                            dict.fromkeys(
+                                m.get("username")
+                                for m in prior_msgs
+                                if m.get("role") == "user"
+                                and m.get("discord_user_id") != message.author.id
+                                and m.get("username")
+                            )
+                        )[:6]
+
+                        decision = await bot.llm.classify_message_for_bot(
+                            author_name=message.author.display_name,
+                            message_content=cleaned_content,
+                            recent_messages=prior_msgs[-7:],
+                            followup_active=has_active_followup,
+                            seconds_since_bot=(
+                                followup_state["seconds_since_bot"] if followup_state else None
+                            ),
+                            same_interlocutor=(
+                                followup_state["same_user"] if followup_state else False
+                            ),
+                            bot_asked_question=(
+                                followup_state["bot_asked_question"] if followup_state else False
+                            ),
+                            other_members=other_members,
+                        )
+                        if decision.get("reply"):
+                            should_reply = True
+                            smart_addressed = True
+                            logger.info(
+                                "[Seguimiento #%s] %s -> responder (%s)",
+                                channel_name,
+                                message.author.display_name,
+                                decision.get("reason", ""),
+                            )
+                        elif has_active_followup:
+                            bot.record_non_bot_human_turn(
+                                message.channel.id,
+                                message.author.id,
+                                switched_to_human=False,
+                            )
+
+                if (
+                    not should_reply
+                    and enabled
+                    and mode == "spontaneous"
+                    and channel_cfg is not None
+                    and not has_active_followup
+                    and not addressed_to_other_human
+                ):
+                    should_reply = await _should_reply_spontaneously(
+                        message.channel.id, channel_cfg, stored_content
+                    )
 
             if should_reply:
-                img_gen_prompt = extract_image_gen_prompt(cleaned_content)
+                effectively_addressed = addressed_directly or smart_addressed
+                img_gen_prompt = (
+                    extract_image_gen_prompt(cleaned_content)
+                    if (addressed_directly or (bot.image_gen_enabled and mode == "always"))
+                    else None
+                )
                 natural_intent = (
                     pend_intent
                     if pend_intent is not None
                     else (
                         intent_router.detect_natural_intent(cleaned_content)
-                        if addressed_directly
+                        if effectively_addressed
                         else None
                     )
                 )
@@ -1469,6 +2089,8 @@ async def on_message(message: discord.Message) -> None:
                             author=message.author,
                             mentions=list(message.mentions),
                             from_voice=False,
+                            addressed_directly=addressed_directly,
+                            raw_text=cleaned_content,
                         )
                     if handled:
                         await asyncio.to_thread(
@@ -1476,64 +2098,93 @@ async def on_message(message: discord.Message) -> None:
                             message.channel.id,
                             False,
                         )
+                        bot.record_bot_turn(message.channel.id, message.author.id, "")
                         natural_handled = True
                     else:
                         natural_handled = False
                 else:
                     natural_handled = False
 
-                if not natural_handled and img_gen_prompt and (addressed_directly or mode == "always"):
-                    async with message.channel.typing():
-                        png_bytes, en_prompt = await bot.image_gen.generate_image(
-                            img_gen_prompt,
-                            openai_client=bot.llm.client,
-                            chat_model=bot.llm.model,
+                if not natural_handled and img_gen_prompt:
+                    if bot.image_gen_enabled and bot.image_gen is not None:
+                        async with message.channel.typing():
+                            png_bytes, en_prompt = await bot.image_gen.generate_image(
+                                img_gen_prompt,
+                                openai_client=bot.llm.client,
+                                chat_model=bot.llm.model,
+                            )
+                            file_obj = discord.File(
+                                io.BytesIO(png_bytes), filename="ultron_gen.png"
+                            )
+                            caption = f"Aquí tienes: **{img_gen_prompt}**"
+                            sent_msg = await message.reply(
+                                caption[:1950], file=file_obj, mention_author=False
+                            )
+                            await asyncio.to_thread(
+                                database.save_message,
+                                guild_id,
+                                message.channel.id,
+                                bot.user.id,
+                                bot.user.display_name,
+                                "assistant",
+                                f"[Imagen generada: {img_gen_prompt} ({en_prompt})]",
+                                sent_msg.id if sent_msg else None,
+                            )
+                            await asyncio.to_thread(
+                                database.touch_channel_bot_activity,
+                                message.channel.id,
+                                False,
+                            )
+                            bot.record_bot_turn(message.channel.id, message.author.id, "")
+                        natural_handled = True
+                    elif addressed_directly:
+                        disabled_msg = (
+                            "La generación de imágenes está deshabilitada por ahora (modo ligero sin imágenes). "
+                            "Puedes reactivarla en `.env` con `IMAGE_GEN_ENABLED=true`."
                         )
-                        file_obj = discord.File(
-                            io.BytesIO(png_bytes), filename="ultron_gen.png"
-                        )
-                        caption = f"Aquí tienes: **{img_gen_prompt}**"
-                        sent_msg = await message.reply(
-                            caption[:1950], file=file_obj, mention_author=False
-                        )
-                        await asyncio.to_thread(
-                            database.save_message,
-                            guild_id,
-                            message.channel.id,
-                            bot.user.id,
-                            bot.user.display_name,
-                            "assistant",
-                            f"[Imagen generada: {img_gen_prompt} ({en_prompt})]",
-                            sent_msg.id if sent_msg else None,
+                        await send_chunked_reply(
+                            message,
+                            disabled_msg,
+                            reply_to_message=(is_mentioned or is_reply_to_bot or called_by_name),
                         )
                         await asyncio.to_thread(
                             database.touch_channel_bot_activity,
                             message.channel.id,
                             False,
                         )
-                elif not natural_handled:
+                        bot.record_bot_turn(message.channel.id, message.author.id, disabled_msg)
+                        natural_handled = True
+
+                if not natural_handled:
                     async with message.channel.typing():
                         web_context = ""
                         if bot.web.enabled:
                             urls = bot.web.extract_urls(cleaned_content)
-                            needs_search, is_news = bot.web.should_auto_search(cleaned_content)
-                            if urls or needs_search:
-                                web_context = await bot.web.build_web_context(
-                                    query=cleaned_content,
-                                    urls=urls,
-                                    news=is_news,
-                                    do_search=needs_search,
-                                )
+                            explicit_search, is_news = bot.web.should_auto_search(cleaned_content)
+                            web_context = await bot.llm.research_and_learn(
+                                user_message=cleaned_content,
+                                channel_id=message.channel.id,
+                                guild_id=guild_id,
+                                urls=urls,
+                                force_search=explicit_search,
+                                explicit_news=is_news,
+                            )
 
-                        active_vc_id = bot.voice_manager.get_active_voice_channel_id(guild_id)
+                        active_vc_id = (
+                            bot.voice_manager.get_active_voice_channel_id(guild_id)
+                            if (bot.voice_enabled and bot.voice_manager is not None)
+                            else None
+                        )
                         live_ctx = await bot.presence.build_live_context_for_llm(
                             guild=message.guild,
                             participant_ids=list(
                                 dict.fromkeys([message.author.id] + mentioned_ids)
                             ),
                             active_voice_channel_id=active_vc_id,
+                            include_voice=bot.voice_enabled,
                         )
 
+                        g_members = list(message.guild.members) if message.guild else None
                         reply_text = await bot.llm.generate_reply(
                             channel_id=message.channel.id,
                             current_user_id=message.author.id,
@@ -1542,6 +2193,10 @@ async def on_message(message: discord.Message) -> None:
                             guild_id=guild_id,
                             web_context=web_context,
                             live_server_context=live_ctx,
+                            vision_enabled=bot.vision_enabled,
+                            image_gen_enabled=bot.image_gen_enabled,
+                            voice_enabled=bot.voice_enabled,
+                            guild_members=g_members,
                         )
 
                         sent_msg = await send_chunked_reply(
@@ -1551,7 +2206,9 @@ async def on_message(message: discord.Message) -> None:
                         )
 
                         if (
-                            active_vc_id is not None
+                            bot.voice_enabled
+                            and bot.voice_manager is not None
+                            and active_vc_id is not None
                             and guild_id is not None
                             and addressed_directly
                             and _TEXT_SPEAK_IN_VOICE_RE.match(
@@ -1577,11 +2234,18 @@ async def on_message(message: discord.Message) -> None:
                             message.channel.id,
                             False,
                         )
+                        bot.record_bot_turn(
+                            message.channel.id,
+                            message.author.id,
+                            reply_text,
+                        )
 
         bot.schedule_fact_extraction(
             discord_user_id=message.author.id,
             display_name=message.author.display_name,
             message_content=stored_content,
+            guild_id=guild_id,
+            guild_members=(list(message.guild.members) if message.guild else None),
         )
         bot.schedule_incremental_consolidation(
             guild_id=guild_id,
@@ -1613,6 +2277,7 @@ async def activar_canal(ctx: commands.Context) -> None:
 async def desactivar_canal(ctx: commands.Context) -> None:
     """Desactiva las respuestas automáticas en el canal actual."""
     await asyncio.to_thread(database.set_channel_active, ctx.channel.id, False)
+    bot.clear_channel_followup(ctx.channel.id)
     await ctx.send(
         f"Entendido, me callo en <#{ctx.channel.id}>. Si me necesitas, mencióname o respóndeme."
     )
@@ -1623,6 +2288,7 @@ async def callate(ctx: commands.Context) -> None:
     """Pasa el canal a modo solo lectura (listen) y apaga proactivo sin hablar."""
     await asyncio.to_thread(database.set_channel_mode, ctx.channel.id, "listen", True)
     await asyncio.to_thread(database.set_channel_proactive, ctx.channel.id, False, None)
+    bot.clear_channel_followup(ctx.channel.id)
     try:
         await ctx.message.add_reaction("🤐")
     except discord.HTTPException:
@@ -1692,6 +2358,8 @@ async def modo(ctx: commands.Context, nombre_modo: str) -> None:
     cfg = await asyncio.to_thread(
         database.set_channel_mode, ctx.channel.id, internal_mode, internal_mode != "off"
     )
+    if internal_mode in ("listen", "off"):
+        bot.clear_channel_followup(ctx.channel.id)
     label = MODE_LABELS_ES.get(cfg["mode"], cfg["mode"])
     await ctx.send(f"Modo de <#{ctx.channel.id}> cambiado a **{label}**.")
 
@@ -1803,9 +2471,12 @@ async def estado(ctx: commands.Context) -> None:
         f"- Perfil del canal: {profile_status}\n"
         f"- Recuerdos de usuarios (`user_facts`): `{stats['total_user_facts']}`\n"
         f"- Lore del servidor (`server_lore`): `{stats['guild_lore_count']}`\n"
+        f"- Red de conocimientos (`kg_nodes`/`kg_edges`/`alias`): `{stats['kg_nodes_count']}` / `{stats['kg_edges_count']}` / `{stats['user_aliases_count']}`\n"
+        f"- Conocimiento web (`web_knowledge`): `{stats['web_knowledge_count']}` | Auto-búsqueda: `{'ON' if (bot.web.enabled and bot.web.auto_verify_enabled) else 'OFF'}`\n"
         f"- Ejemplos enseñados (`training_examples`): `{stats['training_examples_count']}` | Perfiles: `{stats['user_profiles_count']}`\n"
         f"- Personalidad v`{stats['personality_version']}` (ánimo: _{stats['current_mood']}_, pensamientos: `{stats['thoughts_count']}`)\n"
-        f"- Modelos: chat `{bot.llm.model}` | embeddings `{bot.memory.embed_model}` | visión `{bot.vision.model}` | img `{bot.image_gen.model_id}`"
+        f"- Modelos: chat `{bot.llm.model}` | embeddings `{bot.memory.embed_model}` | visión `{bot.vision.model if bot.vision is not None else 'OFF'}` | img `{bot.image_gen.model_id if bot.image_gen is not None else 'OFF'}`\n"
+        f"- Seguimiento inteligente: `{'ON (' + str(bot.smart_followup_window_seconds) + 's)' if bot.smart_followup_enabled else 'OFF'}`"
     )
     await send_chunked_ctx(ctx, msg)
 
@@ -2214,6 +2885,7 @@ async def reset(ctx: commands.Context) -> None:
     deleted_count = await asyncio.to_thread(
         database.clear_channel_messages, ctx.channel.id
     )
+    bot.clear_channel_followup(ctx.channel.id)
     await ctx.send(
         f"Historial reciente borrado ({deleted_count} mensajes en este canal). "
         "La memoria a largo plazo (`user_facts`, episodios y lore) sigue intacta."
@@ -2223,6 +2895,13 @@ async def reset(ctx: commands.Context) -> None:
 @bot.command(name="ver")
 async def ver(ctx: commands.Context, *, pregunta: str = "") -> None:
     """Analiza la imagen adjunta (o del mensaje respondido) con visión local."""
+    if not bot.vision_enabled or bot.vision is None:
+        await ctx.send(
+            "La lectura de imágenes (visión) está deshabilitada por ahora (modo ligero sin imágenes). "
+            "Puedes reactivarla en `.env` con `VISION_ENABLED=true`."
+        )
+        return
+
     async with ctx.channel.typing():
         descs = await bot.vision.analyze_discord_message_images(
             ctx.message, user_hint=pregunta
@@ -2276,6 +2955,13 @@ async def ver(ctx: commands.Context, *, pregunta: str = "") -> None:
 @bot.command(name="imagina", aliases=["generar", "dibuja", "imagen"])
 async def imagina(ctx: commands.Context, *, prompt: str) -> None:
     """Genera una imagen localmente en tu RTX 5060 Ti con SDXL-Turbo."""
+    if not bot.image_gen_enabled or bot.image_gen is None:
+        await ctx.send(
+            "La generación de imágenes está deshabilitada por ahora (modo ligero sin imágenes). "
+            "Puedes reactivarla en `.env` con `IMAGE_GEN_ENABLED=true`."
+        )
+        return
+
     clean_p = prompt.strip()
     if not clean_p:
         await ctx.send("Dime qué quieres que dibuje después de `!imagina`.")
@@ -2315,20 +3001,26 @@ async def imagina(ctx: commands.Context, *, prompt: str) -> None:
 
 @bot.command(name="buscar", aliases=["web", "internet"])
 async def buscar(ctx: commands.Context, *, consulta: str) -> None:
-    """Busca en internet en tiempo real y responde como Ultron."""
+    """Busca a fondo en internet, guarda/enriquece conocimiento en BD y responde como Ultron."""
     q = consulta.strip()
     if not q:
         await ctx.send("Escribe lo que quieres buscar después de `!buscar`.")
         return
 
     async with ctx.channel.typing():
+        guild_id = ctx.guild.id if ctx.guild else None
         _, is_news = bot.web.should_auto_search(q)
-        web_ctx = await bot.web.build_web_context(query=q, news=is_news, do_search=True)
+        web_ctx = await bot.llm.research_and_learn(
+            user_message=q,
+            channel_id=ctx.channel.id,
+            guild_id=guild_id,
+            force_search=True,
+            explicit_news=is_news,
+        )
         if not web_ctx:
             await ctx.send("No encontré resultados en internet para esa búsqueda.")
             return
 
-        guild_id = ctx.guild.id if ctx.guild else None
         await asyncio.to_thread(
             database.upsert_user,
             ctx.author.id,
@@ -2352,6 +3044,9 @@ async def buscar(ctx: commands.Context, *, consulta: str) -> None:
             bot_user_id=bot.user.id if bot.user else None,
             guild_id=guild_id,
             web_context=web_ctx,
+            vision_enabled=bot.vision_enabled,
+            image_gen_enabled=bot.image_gen_enabled,
+            voice_enabled=bot.voice_enabled,
         )
         sent = await send_chunked_reply(ctx.message, reply, reply_to_message=True)
         if bot.user:
@@ -2369,7 +3064,7 @@ async def buscar(ctx: commands.Context, *, consulta: str) -> None:
 
 @bot.command(name="leer_web")
 async def leer_web(ctx: commands.Context, url: str) -> None:
-    """Lee una página web pública y la comenta/resume."""
+    """Lee una página web pública, guarda lo aprendido en BD y la comenta/resume."""
     async with ctx.channel.typing():
         page = await bot.web.fetch_url_text(url.strip(), max_chars=2400)
         if not page or not page.get("text"):
@@ -2395,12 +3090,28 @@ async def leer_web(ctx: commands.Context, url: str) -> None:
             ctx.message.created_at.astimezone().replace(tzinfo=None),
         )
         web_ctx = f"[Contenido de {page['title']} ({page['url']})]:\n{page['text']}"
+        await bot.llm.distill_and_save_web_knowledge(
+            guild_id=guild_id,
+            topic=page["title"],
+            user_question=f"Lectura de {page['url']}",
+            research_data={
+                "distill_context": web_ctx,
+                "reply_context": web_ctx,
+                "source_urls": [page["url"]],
+                "queries": [],
+            },
+            category="general",
+            time_sensitive=False,
+        )
         reply = await bot.llm.generate_reply(
             channel_id=ctx.channel.id,
             current_user_id=ctx.author.id,
             bot_user_id=bot.user.id if bot.user else None,
             guild_id=guild_id,
             web_context=web_ctx,
+            vision_enabled=bot.vision_enabled,
+            image_gen_enabled=bot.image_gen_enabled,
+            voice_enabled=bot.voice_enabled,
         )
         sent = await send_chunked_reply(ctx.message, reply, reply_to_message=True)
         if bot.user:
@@ -2414,6 +3125,69 @@ async def leer_web(ctx: commands.Context, url: str) -> None:
                 reply,
                 sent.id if sent else None,
             )
+
+
+@bot.command(name="conocimiento", aliases=["conocimiento_web", "saber"])
+async def conocimiento(ctx: commands.Context, *, consulta: str = "") -> None:
+    """Lista o busca el conocimiento web verificado guardado en PostgreSQL."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    text = await _build_web_knowledge_text(guild_id, consulta)
+    await send_chunked_ctx(ctx, text)
+
+
+@bot.command(name="olvidar_web")
+async def olvidar_web(ctx: commands.Context, knowledge_id: int) -> None:
+    """Elimina un registro de web_knowledge por su ID."""
+    deleted = await asyncio.to_thread(database.delete_web_knowledge, knowledge_id)
+    if not deleted:
+        await ctx.send(f"No existe ningún conocimiento web con el ID `#{knowledge_id}`.")
+        return
+    await ctx.send(f"Olvidado el conocimiento web `#{deleted['id']}`: **{deleted['topic']}**")
+
+
+@bot.command(name="alias", aliases=["apodo"])
+async def cmd_alias(ctx: commands.Context, usuario: discord.Member, *, apodo: str) -> None:
+    """Enlaza un apodo o nombre real con un miembro del servidor."""
+    clean_alias = apodo.strip()
+    if len(clean_alias) < 2:
+        await ctx.send("Indica un apodo o nombre real válido después de la mención.")
+        return
+    guild_id = ctx.guild.id if ctx.guild else None
+    await asyncio.to_thread(
+        database.upsert_user, usuario.id, usuario.name, usuario.display_name
+    )
+    await asyncio.to_thread(
+        database.upsert_kg_node, guild_id, usuario.display_name, "person", usuario.id, None, None
+    )
+    await asyncio.to_thread(
+        database.add_user_alias, guild_id, usuario.id, clean_alias, "nickname", "manual"
+    )
+    bot.kg.invalidate_cache(guild_id)
+    await ctx.send(
+        f"Listo: enlazado **{clean_alias}** -> **{usuario.display_name}** en identidades y red de conocimientos."
+    )
+
+
+@bot.command(name="quien_es", aliases=["quienes"])
+async def cmd_quien_es(ctx: commands.Context, *, nombre: str) -> None:
+    """Muestra qué sabe Ultron de un miembro, sus apodos y conexiones en la red."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    g_members = list(ctx.guild.members) if ctx.guild else None
+    dossier = await asyncio.to_thread(
+        bot.kg.format_entity_dossier, guild_id, nombre, g_members
+    )
+    await send_chunked_ctx(ctx, dossier)
+
+
+@bot.command(name="red", aliases=["grafo", "conocimientos"])
+async def cmd_red(ctx: commands.Context, *, entidad: str = "") -> None:
+    """Muestra la red de conocimientos completa o filtrada por una persona/tema."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    g_members = list(ctx.guild.members) if ctx.guild else None
+    dossier = await asyncio.to_thread(
+        bot.kg.format_entity_dossier, guild_id, entidad, g_members
+    )
+    await send_chunked_ctx(ctx, dossier)
 
 
 @bot.command(name="evolucion", aliases=["pensamientos", "mente"])
@@ -2744,7 +3518,9 @@ async def ayuda(ctx: commands.Context) -> None:
     guide = (
         "**Comandos de Ultron AI**\n\n"
         "**Sin comandos ni `@` (habla natural — todo funciona sin `!`):**\n"
-        "- `ultron ...` — Habla con él en cualquier canal\n"
+        "- `ultron ...` — Inicia charla con él en cualquier canal\n"
+        "- **Seguimiento inteligente**: cuando estás hablando con Ultron, puedes seguir la conversación sin repetir `ultron`; si hablas con otra persona, se queda callado\n"
+        "- *(Nota: visión y generación de imágenes están deshabilitadas por defecto en modo ligero; voz sigue activa. Todo es configurable en `.env` con `VISION_ENABLED`, `IMAGE_GEN_ENABLED` y `VOICE_ENABLED`)*\n"
         "- `ultron entra al canal de voz` / `ultron sal de voz` / `ultron quién está en voz`\n"
         "- `ultron entrena mi voz` / `ultron entrena la voz de @persona` — Entra a llamada y te guía 5 frases para clonar tu voz\n"
         "- `ultron usa la voz de @persona` / `ultron usa tu voz normal` / `ultron qué voces tienes` / `ultron borra mi voz`\n"
@@ -2769,17 +3545,19 @@ async def ayuda(ctx: commands.Context) -> None:
         "- `!buscar_memoria <consulta>` — Busca en episodios y lore con RAG híbrido\n"
         "- `!lore` / `!agregar_lore Título | Descripción` / `!olvidar_lore <id>` — Gestiona chistes internos y tradiciones\n\n"
         "**Visión, imágenes e internet:**\n"
-        "- `!ver [pregunta]` — Analiza imágenes adjuntas o respondidas (también funciona automático al mandar fotos)\n"
-        "- `!imagina <prompt>` — Genera una imagen local en RTX 5060 Ti (`!generar`, `!dibuja`, o pídeselo hablando)\n"
-        "- `!buscar <consulta>` / `!leer_web <url>` — Búsqueda web y lectura de páginas en tiempo real\n\n"
+        "- `!ver [pregunta]` — Analiza imágenes adjuntas o respondidas (si `VISION_ENABLED=true`)\n"
+        "- `!imagina <prompt>` — Genera una imagen local en RTX 5060 Ti (si `IMAGE_GEN_ENABLED=true`)\n"
+        "- `!buscar <consulta>` / `!leer_web <url>` — Investiga en internet a fondo y guarda/enriquece lo aprendido en BD (además auto-verifica si no está seguro)\n"
+        "- `!conocimiento [consulta]` / `!olvidar_web <id>` — Lista, busca u olvida el conocimiento web guardado en PostgreSQL\n\n"
         "**Personalidad evolutiva y entrenamiento colaborativo:**\n"
         "- `!evolucion` / `!evolucionar` — Ver pensamientos propios, ánimo y evolución de `bot_config`\n"
         "- `!auto_evolucion <on|off> [mensajes]` / `!revertir_personalidad <version>`\n"
         "- `!ensena situación | respuesta` / `!corregir <cómo responder>` — Todo el server puede entrenarlo\n"
         "- `!entrenamientos` / `!borrar_entrenamiento <id>` / `!escuchar_servidor [on|off]`\n"
         "- `!perfil [@usuario]` / `!actualizar_perfiles` / `!exportar_dataset`\n\n"
-        "**Memoria de usuarios y personalidad:**\n"
+        "**Memoria de usuarios, identidades y red de conocimientos:**\n"
         "- `!recuerda [@usuario] <dato>` / `!memoria [@usuario]` / `!olvida <id>`\n"
+        "- `!alias @usuario <apodo>` / `!quien_es <nombre>` / `!red [entidad]` — Identidades y grafo de relaciones\n"
         "- `!personalidad <prompt>` / `!ver_personalidad`\n"
         "- `!reset` — Borra solo los mensajes recientes del canal (mantiene memoria consolidada)"
     )

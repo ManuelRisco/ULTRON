@@ -1194,11 +1194,27 @@ def get_channel_stats(channel_id: int, guild_id: int | None) -> dict[str, Any]:
                 lore_count = int(cur.fetchone()[0])
                 cur.execute("SELECT COUNT(*) FROM training_examples WHERE guild_id = %s OR guild_id IS NULL;", (guild_id,))
                 training_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM web_knowledge WHERE guild_id = %s OR guild_id IS NULL;", (guild_id,))
+                web_knowledge_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM kg_nodes WHERE guild_id = %s OR guild_id IS NULL;", (guild_id,))
+                kg_nodes_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM kg_edges WHERE (guild_id = %s OR guild_id IS NULL) AND NOT superseded;", (guild_id,))
+                kg_edges_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM user_aliases WHERE guild_id = %s OR guild_id IS NULL;", (guild_id,))
+                user_aliases_count = int(cur.fetchone()[0])
             else:
                 cur.execute("SELECT COUNT(*) FROM server_lore;")
                 lore_count = int(cur.fetchone()[0])
                 cur.execute("SELECT COUNT(*) FROM training_examples;")
                 training_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM web_knowledge;")
+                web_knowledge_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM kg_nodes;")
+                kg_nodes_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM kg_edges WHERE NOT superseded;")
+                kg_edges_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM user_aliases;")
+                user_aliases_count = int(cur.fetchone()[0])
 
             cur.execute("SELECT COUNT(*) FROM ultron_thoughts;")
             thoughts_count = int(cur.fetchone()[0])
@@ -1214,6 +1230,10 @@ def get_channel_stats(channel_id: int, guild_id: int | None) -> dict[str, Any]:
         "total_user_facts": total_facts,
         "guild_lore_count": lore_count,
         "training_examples_count": training_count,
+        "web_knowledge_count": web_knowledge_count,
+        "kg_nodes_count": kg_nodes_count,
+        "kg_edges_count": kg_edges_count,
+        "user_aliases_count": user_aliases_count,
         "thoughts_count": thoughts_count,
         "user_profiles_count": profiles_count,
         "personality_version": evo["version"],
@@ -2445,3 +2465,752 @@ def set_voice_reply_mode(mode: str) -> str:
         raise ValueError(f"Modo de voz inválido: {mode}")
     set_config("voice_reply_mode", clean)
     return clean
+
+
+def _normalize_topic_key(topic: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (topic or "").lower())
+    without_accents = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^a-z0-9]+", " ", without_accents).strip()
+    return cleaned[:140] or "tema"
+
+
+def _merge_unique_str_list(existing: list[str] | None, new_items: list[str] | None, max_items: int = 10) -> list[str]:
+    merged: list[str] = []
+    seen: set[str] = set()
+    for val in list(existing or []) + list(new_items or []):
+        clean = re.sub(r"\s+", " ", str(val or "")).strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            merged.append(clean)
+            if len(merged) >= max_items:
+                break
+    return merged
+
+
+def upsert_web_knowledge(
+    *,
+    guild_id: int | None,
+    topic: str,
+    summary: str,
+    key_facts: str | None = None,
+    source_urls: list[str] | None = None,
+    queries_used: list[str] | None = None,
+    category: str = "general",
+    time_sensitive: bool = False,
+    confidence: float = 0.85,
+    embedding: bytes | None = None,
+    embedding_dim: int | None = None,
+    existing_id: int | None = None,
+) -> dict[str, Any]:
+    """Guarda o enriquece conocimiento verificado desde internet en PostgreSQL."""
+    clean_topic = re.sub(r"\s+", " ", topic or "").strip()[:160] or "Tema web"
+    clean_summary = re.sub(r"\s+", " ", summary or "").strip()[:2000]
+    clean_facts = re.sub(r"\s+", " ", key_facts or "").strip()[:1200] or None
+    clean_cat = re.sub(r"\s+", " ", category or "general").strip().lower()[:40] or "general"
+    clean_conf = max(0.0, min(1.0, float(confidence)))
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+    topic_norm = _normalize_topic_key(clean_topic)
+    emb_bin = psycopg2.Binary(embedding) if embedding is not None else None
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if existing_id is not None:
+                cur.execute(
+                    "SELECT id, source_urls, queries_used FROM web_knowledge WHERE id = %s;",
+                    (int(existing_id),),
+                )
+                prev_row = cur.fetchone()
+                if prev_row:
+                    merged_urls = _merge_unique_str_list(prev_row.get("source_urls"), source_urls, 10)
+                    merged_queries = _merge_unique_str_list(prev_row.get("queries_used"), queries_used, 10)
+                    cur.execute(
+                        """
+                        UPDATE web_knowledge
+                        SET topic = %s,
+                            summary = %s,
+                            key_facts = %s,
+                            source_urls = %s,
+                            queries_used = %s,
+                            category = %s,
+                            time_sensitive = %s,
+                            confidence = %s,
+                            times_enriched = times_enriched + 1,
+                            embedding = COALESCE(%s, embedding),
+                            embedding_dim = COALESCE(%s, embedding_dim),
+                            updated_at = NOW()
+                        WHERE id = %s
+                        RETURNING id, topic, summary, key_facts, source_urls,
+                                  category, time_sensitive, confidence, times_enriched, updated_at;
+                        """,
+                        (
+                            clean_topic,
+                            clean_summary,
+                            clean_facts,
+                            merged_urls,
+                            merged_queries,
+                            clean_cat,
+                            bool(time_sensitive),
+                            clean_conf,
+                            emb_bin,
+                            embedding_dim,
+                            int(existing_id),
+                        ),
+                    )
+                    return dict(cur.fetchone())
+
+            cur.execute(
+                """
+                SELECT id, source_urls, queries_used
+                FROM web_knowledge
+                WHERE scope_guild_id = %s AND topic_norm = %s;
+                """,
+                (scope_guild_id, topic_norm),
+            )
+            prev_same = cur.fetchone()
+            merged_urls = _merge_unique_str_list(
+                prev_same.get("source_urls") if prev_same else None, source_urls, 10
+            )
+            merged_queries = _merge_unique_str_list(
+                prev_same.get("queries_used") if prev_same else None, queries_used, 10
+            )
+
+            cur.execute(
+                """
+                INSERT INTO web_knowledge (
+                    guild_id, scope_guild_id, topic, topic_norm, summary, key_facts,
+                    source_urls, queries_used, category, time_sensitive, confidence,
+                    times_enriched, embedding, embedding_dim
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, %s, %s)
+                ON CONFLICT (scope_guild_id, topic_norm) DO UPDATE
+                SET topic = EXCLUDED.topic,
+                    summary = EXCLUDED.summary,
+                    key_facts = EXCLUDED.key_facts,
+                    source_urls = EXCLUDED.source_urls,
+                    queries_used = EXCLUDED.queries_used,
+                    category = EXCLUDED.category,
+                    time_sensitive = EXCLUDED.time_sensitive,
+                    confidence = GREATEST(web_knowledge.confidence, EXCLUDED.confidence),
+                    times_enriched = web_knowledge.times_enriched + 1,
+                    embedding = COALESCE(EXCLUDED.embedding, web_knowledge.embedding),
+                    embedding_dim = COALESCE(EXCLUDED.embedding_dim, web_knowledge.embedding_dim),
+                    updated_at = NOW()
+                RETURNING id, topic, summary, key_facts, source_urls,
+                          category, time_sensitive, confidence, times_enriched, updated_at;
+                """,
+                (
+                    guild_id,
+                    scope_guild_id,
+                    clean_topic,
+                    topic_norm,
+                    clean_summary,
+                    clean_facts,
+                    merged_urls,
+                    merged_queries,
+                    clean_cat,
+                    bool(time_sensitive),
+                    clean_conf,
+                    emb_bin,
+                    embedding_dim,
+                ),
+            )
+            return dict(cur.fetchone())
+
+
+def get_web_knowledge_for_search(
+    guild_id: int | None,
+    query_text: str = "",
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    """Obtiene conocimiento web guardado con ranking FTS español y vector BYTEA."""
+    clean_query = re.sub(r"\s+", " ", query_text or "").strip()
+    scope_clause = "(guild_id = %s OR guild_id IS NULL)" if guild_id is not None else "TRUE"
+    scope_params: list[Any] = [int(guild_id)] if guild_id is not None else []
+
+    if clean_query:
+        sql = f"""
+            SELECT id, guild_id, topic, topic_norm, summary, key_facts,
+                   source_urls, queries_used, category, time_sensitive, confidence,
+                   times_enriched, embedding, embedding_dim, created_at, updated_at,
+                   ts_rank(
+                       to_tsvector(
+                           'spanish',
+                           COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_facts, '')
+                       ),
+                       plainto_tsquery('spanish', %s)
+                   ) AS fts_rank
+            FROM web_knowledge
+            WHERE {scope_clause}
+            ORDER BY updated_at DESC, id DESC
+            LIMIT %s;
+        """
+        params = [clean_query] + scope_params + [int(limit)]
+    else:
+        sql = f"""
+            SELECT id, guild_id, topic, topic_norm, summary, key_facts,
+                   source_urls, queries_used, category, time_sensitive, confidence,
+                   times_enriched, embedding, embedding_dim, created_at, updated_at,
+                   0.0 AS fts_rank
+            FROM web_knowledge
+            WHERE {scope_clause}
+            ORDER BY updated_at DESC, id DESC
+            LIMIT %s;
+        """
+        params = scope_params + [int(limit)]
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+
+    results: list[dict[str, Any]] = []
+    for row in rows:
+        item = dict(row)
+        if item.get("embedding") is not None:
+            item["embedding"] = bytes(item["embedding"])
+        results.append(item)
+    return results
+
+
+def list_web_knowledge(guild_id: int | None, limit: int = 25) -> list[dict[str, Any]]:
+    """Lista los temas más recientes aprendidos desde internet."""
+    if guild_id is not None:
+        sql = """
+            SELECT id, topic, summary, key_facts, source_urls, category,
+                   time_sensitive, times_enriched, created_at, updated_at
+            FROM web_knowledge
+            WHERE guild_id = %s OR guild_id IS NULL
+            ORDER BY updated_at DESC, id DESC
+            LIMIT %s;
+        """
+        params: tuple[Any, ...] = (int(guild_id), int(limit))
+    else:
+        sql = """
+            SELECT id, topic, summary, key_facts, source_urls, category,
+                   time_sensitive, times_enriched, created_at, updated_at
+            FROM web_knowledge
+            ORDER BY updated_at DESC, id DESC
+            LIMIT %s;
+        """
+        params = (int(limit),)
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, params)
+            return [dict(row) for row in cur.fetchall()]
+
+
+def get_web_knowledge_by_id(knowledge_id: int) -> dict[str, Any] | None:
+    """Devuelve un registro puntual de web_knowledge por ID."""
+    sql = """
+        SELECT id, guild_id, topic, topic_norm, summary, key_facts,
+               source_urls, queries_used, category, time_sensitive, confidence,
+               times_enriched, created_at, updated_at
+        FROM web_knowledge
+        WHERE id = %s;
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, (int(knowledge_id),))
+            row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def delete_web_knowledge(knowledge_id: int) -> dict[str, Any] | None:
+    """Elimina un conocimiento web guardado por su ID."""
+    sql = """
+        DELETE FROM web_knowledge
+        WHERE id = %s
+        RETURNING id, topic, summary;
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, (int(knowledge_id),))
+            row = cur.fetchone()
+    return dict(row) if row else None
+
+
+def _normalize_kg_key(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (text or "").lower())
+    without_accents = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    cleaned = re.sub(r"[^a-z0-9]+", " ", without_accents).strip()
+    return cleaned[:120]
+
+
+def get_all_users(limit: int = 300) -> list[dict[str, Any]]:
+    """Lista los usuarios registrados en PostgreSQL ordenados por actividad reciente."""
+    sql = """
+        SELECT discord_user_id, username, display_name, last_seen
+        FROM users
+        ORDER BY last_seen DESC NULLS LAST, discord_user_id ASC
+        LIMIT %s;
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, (int(limit),))
+            return [dict(row) for row in cur.fetchall()]
+
+
+def add_user_alias(
+    guild_id: int | None,
+    discord_user_id: int,
+    alias: str,
+    alias_type: str = "nickname",
+    source: str = "auto",
+) -> dict[str, Any] | None:
+    """Registra o actualiza un apodo o nombre real para un usuario y lo enlaza al nodo persona."""
+    clean_alias = re.sub(r"\s+", " ", (alias or "").strip().lstrip("@"))[:80]
+    alias_norm = _normalize_kg_key(clean_alias)
+    if len(alias_norm) < 2:
+        return None
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+    clean_type = re.sub(r"\s+", "_", (alias_type or "nickname").strip().lower())[:30] or "nickname"
+    clean_source = (source or "auto").strip().lower()[:30] or "auto"
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                INSERT INTO user_aliases (
+                    guild_id, scope_guild_id, discord_user_id, alias, alias_norm, alias_type, source
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                ON CONFLICT (scope_guild_id, discord_user_id, alias_norm) DO UPDATE
+                SET alias = EXCLUDED.alias,
+                    alias_type = CASE
+                        WHEN user_aliases.source = 'manual' THEN user_aliases.alias_type
+                        ELSE EXCLUDED.alias_type
+                    END,
+                    source = CASE
+                        WHEN user_aliases.source = 'manual' THEN 'manual'
+                        ELSE EXCLUDED.source
+                    END
+                RETURNING id, discord_user_id, alias, alias_norm, alias_type, source;
+                """,
+                (
+                    guild_id,
+                    scope_guild_id,
+                    int(discord_user_id),
+                    clean_alias,
+                    alias_norm,
+                    clean_type,
+                    clean_source,
+                ),
+            )
+            row = cur.fetchone()
+
+            cur.execute(
+                """
+                SELECT id, aliases
+                FROM kg_nodes
+                WHERE scope_guild_id = %s AND discord_user_id = %s
+                LIMIT 1;
+                """,
+                (scope_guild_id, int(discord_user_id)),
+            )
+            node_row = cur.fetchone()
+            if node_row:
+                merged = _merge_unique_str_list(node_row.get("aliases"), [clean_alias], 20)
+                cur.execute(
+                    "UPDATE kg_nodes SET aliases = %s, updated_at = NOW() WHERE id = %s;",
+                    (merged, int(node_row["id"])),
+                )
+
+    return dict(row) if row else None
+
+
+def get_user_aliases_map(guild_id: int | None) -> dict[int, list[dict[str, Any]]]:
+    """Devuelve todos los apodos conocidos agrupados por discord_user_id."""
+    if guild_id is not None:
+        sql = """
+            SELECT id, discord_user_id, alias, alias_norm, alias_type, source
+            FROM user_aliases
+            WHERE guild_id = %s OR guild_id IS NULL
+            ORDER BY (source = 'manual') DESC, id ASC;
+        """
+        params: tuple[Any, ...] = (int(guild_id),)
+    else:
+        sql = """
+            SELECT id, discord_user_id, alias, alias_norm, alias_type, source
+            FROM user_aliases
+            ORDER BY (source = 'manual') DESC, id ASC;
+        """
+        params = ()
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+
+    grouped: dict[int, list[dict[str, Any]]] = {}
+    for r in rows:
+        item = dict(r)
+        grouped.setdefault(int(item["discord_user_id"]), []).append(item)
+    return grouped
+
+
+def get_aliases_for_users(
+    user_ids: list[int],
+    guild_id: int | None = None,
+) -> dict[int, list[str]]:
+    """Devuelve la lista limpia de apodos/alias para un conjunto de usuarios."""
+    unique_ids = list({int(uid) for uid in user_ids if uid is not None})
+    if not unique_ids:
+        return {}
+
+    if guild_id is not None:
+        sql = """
+            SELECT discord_user_id, alias
+            FROM user_aliases
+            WHERE discord_user_id = ANY(%s)
+              AND (guild_id = %s OR guild_id IS NULL)
+              AND alias_type != 'derived'
+            ORDER BY (source = 'manual') DESC, id ASC;
+        """
+        params: tuple[Any, ...] = (unique_ids, int(guild_id))
+    else:
+        sql = """
+            SELECT discord_user_id, alias
+            FROM user_aliases
+            WHERE discord_user_id = ANY(%s)
+              AND alias_type != 'derived'
+            ORDER BY (source = 'manual') DESC, id ASC;
+        """
+        params = (unique_ids,)
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, params)
+            rows = cur.fetchall()
+
+    out: dict[int, list[str]] = {}
+    for r in rows:
+        uid = int(r["discord_user_id"])
+        al = str(r["alias"]).strip()
+        if al and al not in out.setdefault(uid, []):
+            out[uid].append(al)
+    return out
+
+
+def upsert_kg_node(
+    guild_id: int | None,
+    name: str,
+    node_type: str = "concept",
+    discord_user_id: int | None = None,
+    summary: str | None = None,
+    aliases: list[str] | None = None,
+) -> dict[str, Any]:
+    """Crea o enriquece un nodo en la red de conocimientos (personas, juegos, conceptos)."""
+    clean_name = re.sub(r"\s+", " ", (name or "").strip())[:140] or "Entidad"
+    name_norm = _normalize_kg_key(clean_name) or "entidad"
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+    clean_type = re.sub(r"\s+", "_", (node_type or "concept").strip().lower())[:40] or "concept"
+    clean_summary = re.sub(r"\s+", " ", (summary or "").strip())[:500] or None
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if discord_user_id is not None:
+                cur.execute(
+                    """
+                    SELECT id, name, aliases, summary
+                    FROM kg_nodes
+                    WHERE scope_guild_id = %s AND discord_user_id = %s
+                    LIMIT 1;
+                    """,
+                    (scope_guild_id, int(discord_user_id)),
+                )
+                existing_user_node = cur.fetchone()
+                if existing_user_node:
+                    merged_aliases = _merge_unique_str_list(
+                        existing_user_node.get("aliases"), aliases, 20
+                    )
+                    cur.execute(
+                        """
+                        UPDATE kg_nodes
+                        SET name = %s,
+                            summary = COALESCE(%s, summary),
+                            aliases = %s,
+                            mention_count = mention_count + 1,
+                            updated_at = NOW()
+                        WHERE id = %s
+                        RETURNING id, guild_id, name, name_norm, node_type, discord_user_id, summary, aliases, mention_count;
+                        """,
+                        (
+                            clean_name,
+                            clean_summary,
+                            merged_aliases,
+                            int(existing_user_node["id"]),
+                        ),
+                    )
+                    return dict(cur.fetchone())
+
+            cur.execute(
+                """
+                SELECT id, aliases
+                FROM kg_nodes
+                WHERE scope_guild_id = %s AND name_norm = %s
+                LIMIT 1;
+                """,
+                (scope_guild_id, name_norm),
+            )
+            prev_same = cur.fetchone()
+            merged_aliases = _merge_unique_str_list(
+                prev_same.get("aliases") if prev_same else None, aliases, 20
+            )
+            cur.execute(
+                """
+                INSERT INTO kg_nodes (
+                    guild_id, scope_guild_id, name, name_norm, node_type, discord_user_id, summary, aliases, mention_count
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1)
+                ON CONFLICT (scope_guild_id, name_norm) DO UPDATE
+                SET node_type = CASE
+                        WHEN kg_nodes.node_type = 'person' THEN 'person'
+                        ELSE EXCLUDED.node_type
+                    END,
+                    discord_user_id = COALESCE(kg_nodes.discord_user_id, EXCLUDED.discord_user_id),
+                    summary = COALESCE(EXCLUDED.summary, kg_nodes.summary),
+                    aliases = EXCLUDED.aliases,
+                    mention_count = kg_nodes.mention_count + 1,
+                    updated_at = NOW()
+                RETURNING id, guild_id, name, name_norm, node_type, discord_user_id, summary, aliases, mention_count;
+                """,
+                (
+                    guild_id,
+                    scope_guild_id,
+                    clean_name,
+                    name_norm,
+                    clean_type,
+                    int(discord_user_id) if discord_user_id is not None else None,
+                    clean_summary,
+                    merged_aliases,
+                ),
+            )
+            return dict(cur.fetchone())
+
+
+def upsert_kg_edge(
+    guild_id: int | None,
+    source_name: str,
+    relation: str,
+    target_name: str,
+    *,
+    source_type: str = "concept",
+    target_type: str = "concept",
+    source_user_id: int | None = None,
+    target_user_id: int | None = None,
+    evidence: str | None = None,
+    confidence: float = 0.85,
+    source: str = "auto",
+    contradicts_relations: list[str] | None = None,
+) -> dict[str, Any]:
+    """Conecta o actualiza una relación en el Knowledge Graph y reemplaza contradicciones."""
+    clean_rel = re.sub(r"\s+", " ", (relation or "").strip())[:60] or "relacionado_con"
+    rel_norm = _normalize_kg_key(clean_rel).replace(" ", "_")[:60] or "relacionado_con"
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+    clean_source = (source or "auto").strip().lower()[:30] or "auto"
+    clean_conf = max(0.0, min(1.0, float(confidence)))
+    clean_evidence = re.sub(r"\s+", " ", (evidence or "").strip())[:300] or None
+
+    src_node = upsert_kg_node(
+        guild_id=guild_id,
+        name=source_name,
+        node_type="person" if source_user_id is not None else source_type,
+        discord_user_id=source_user_id,
+    )
+    tgt_node = upsert_kg_node(
+        guild_id=guild_id,
+        name=target_name,
+        node_type="person" if target_user_id is not None else target_type,
+        discord_user_id=target_user_id,
+    )
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if contradicts_relations:
+                contra_norms = [
+                    _normalize_kg_key(r).replace(" ", "_")[:60]
+                    for r in contradicts_relations
+                    if r and _normalize_kg_key(r)
+                ]
+                if contra_norms:
+                    if clean_source in ("manual", "correction"):
+                        cur.execute(
+                            """
+                            UPDATE kg_edges
+                            SET superseded = TRUE, updated_at = NOW()
+                            WHERE scope_guild_id = %s
+                              AND source_node_id = %s
+                              AND relation_norm = ANY(%s)
+                              AND NOT superseded;
+                            """,
+                            (scope_guild_id, int(src_node["id"]), contra_norms),
+                        )
+                    else:
+                        cur.execute(
+                            """
+                            UPDATE kg_edges
+                            SET superseded = TRUE, updated_at = NOW()
+                            WHERE scope_guild_id = %s
+                              AND source_node_id = %s
+                              AND relation_norm = ANY(%s)
+                              AND source NOT IN ('manual', 'correction')
+                              AND NOT superseded;
+                            """,
+                            (scope_guild_id, int(src_node["id"]), contra_norms),
+                        )
+
+            cur.execute(
+                """
+                INSERT INTO kg_edges (
+                    guild_id, scope_guild_id, source_node_id, relation, relation_norm,
+                    target_node_id, evidence, confidence, weight, source, superseded
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, FALSE)
+                ON CONFLICT (scope_guild_id, source_node_id, relation_norm, target_node_id) DO UPDATE
+                SET relation = EXCLUDED.relation,
+                    evidence = COALESCE(EXCLUDED.evidence, kg_edges.evidence),
+                    confidence = CASE
+                        WHEN EXCLUDED.source IN ('manual', 'correction') THEN GREATEST(kg_edges.confidence, EXCLUDED.confidence, 0.95)
+                        ELSE GREATEST(kg_edges.confidence, EXCLUDED.confidence)
+                    END,
+                    weight = kg_edges.weight + 1,
+                    source = CASE
+                        WHEN kg_edges.source = 'manual' AND EXCLUDED.source = 'auto' THEN 'manual'
+                        WHEN EXCLUDED.source IN ('manual', 'correction') THEN EXCLUDED.source
+                        ELSE kg_edges.source
+                    END,
+                    superseded = FALSE,
+                    updated_at = NOW()
+                RETURNING id, source_node_id, relation, relation_norm, target_node_id,
+                          confidence, weight, source, superseded;
+                """,
+                (
+                    guild_id,
+                    scope_guild_id,
+                    int(src_node["id"]),
+                    clean_rel,
+                    rel_norm,
+                    int(tgt_node["id"]),
+                    clean_evidence,
+                    clean_conf,
+                    clean_source,
+                ),
+            )
+            edge_row = dict(cur.fetchone())
+
+    edge_row["source_name"] = src_node["name"]
+    edge_row["target_name"] = tgt_node["name"]
+    return edge_row
+
+
+def get_kg_nodes_for_guild(guild_id: int | None, limit: int = 300) -> list[dict[str, Any]]:
+    """Lista los nodos del Knowledge Graph del servidor ordenados por relevancia."""
+    if guild_id is not None:
+        sql = """
+            SELECT id, guild_id, name, name_norm, node_type, discord_user_id,
+                   summary, aliases, mention_count, updated_at
+            FROM kg_nodes
+            WHERE guild_id = %s OR guild_id IS NULL
+            ORDER BY mention_count DESC, updated_at DESC
+            LIMIT %s;
+        """
+        params: tuple[Any, ...] = (int(guild_id), int(limit))
+    else:
+        sql = """
+            SELECT id, guild_id, name, name_norm, node_type, discord_user_id,
+                   summary, aliases, mention_count, updated_at
+            FROM kg_nodes
+            ORDER BY mention_count DESC, updated_at DESC
+            LIMIT %s;
+        """
+        params = (int(limit),)
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, params)
+            return [dict(row) for row in cur.fetchall()]
+
+
+def get_kg_subgraph(
+    guild_id: int | None,
+    node_ids: list[int],
+    user_ids: list[int],
+    max_edges: int = 24,
+) -> dict[str, Any]:
+    """Recupera nodos semilla y sus aristas activas dentro de la red de conocimientos."""
+    clean_nids = list({int(n) for n in node_ids if n is not None})
+    clean_uids = list({int(u) for u in user_ids if u is not None})
+    if not clean_nids and not clean_uids:
+        return {"nodes": [], "edges": []}
+
+    scope_clause = "(n.guild_id = %s OR n.guild_id IS NULL)" if guild_id is not None else "TRUE"
+    edge_scope = "(e.guild_id = %s OR e.guild_id IS NULL)" if guild_id is not None else "TRUE"
+
+    conds: list[str] = []
+    seed_params: list[Any] = [int(guild_id)] if guild_id is not None else []
+    if clean_nids:
+        conds.append("n.id = ANY(%s)")
+        seed_params.append(clean_nids)
+    if clean_uids:
+        conds.append("n.discord_user_id = ANY(%s)")
+        seed_params.append(clean_uids)
+
+    seed_sql = f"""
+        SELECT n.id, n.name, n.node_type, n.discord_user_id, n.summary, n.aliases
+        FROM kg_nodes n
+        WHERE {scope_clause} AND ({' OR '.join(conds)});
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(seed_sql, seed_params)
+            seed_nodes = [dict(r) for r in cur.fetchall()]
+            seed_ids = [int(n["id"]) for n in seed_nodes]
+            if not seed_ids:
+                return {"nodes": [], "edges": []}
+
+            edge_params: list[Any] = [int(guild_id)] if guild_id is not None else []
+            edge_params.extend([seed_ids, seed_ids, int(max_edges)])
+            edge_sql = f"""
+                SELECT e.id, e.relation, e.relation_norm, e.evidence, e.confidence,
+                       e.weight, e.source, e.updated_at,
+                       s.id AS source_id, s.name AS source_name, s.node_type AS source_type, s.discord_user_id AS source_user_id,
+                       t.id AS target_id, t.name AS target_name, t.node_type AS target_type, t.discord_user_id AS target_user_id
+                FROM kg_edges e
+                JOIN kg_nodes s ON s.id = e.source_node_id
+                JOIN kg_nodes t ON t.id = e.target_node_id
+                WHERE {edge_scope}
+                  AND NOT e.superseded
+                  AND (e.source_node_id = ANY(%s) OR e.target_node_id = ANY(%s))
+                ORDER BY (e.source IN ('manual', 'correction')) DESC, e.confidence DESC, e.updated_at DESC
+                LIMIT %s;
+            """
+            cur.execute(edge_sql, edge_params)
+            edges = [dict(r) for r in cur.fetchall()]
+
+    return {"nodes": seed_nodes, "edges": edges}
+
+
+def get_kg_stats(guild_id: int | None) -> dict[str, int]:
+    """Devuelve estadísticas resumidas de nodos, conexiones y apodos."""
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if guild_id is not None:
+                cur.execute("SELECT COUNT(*) FROM user_aliases WHERE guild_id = %s OR guild_id IS NULL;", (int(guild_id),))
+                aliases_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM kg_nodes WHERE guild_id = %s OR guild_id IS NULL;", (int(guild_id),))
+                nodes_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM kg_edges WHERE (guild_id = %s OR guild_id IS NULL) AND NOT superseded;", (int(guild_id),))
+                edges_count = int(cur.fetchone()[0])
+            else:
+                cur.execute("SELECT COUNT(*) FROM user_aliases;")
+                aliases_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM kg_nodes;")
+                nodes_count = int(cur.fetchone()[0])
+                cur.execute("SELECT COUNT(*) FROM kg_edges WHERE NOT superseded;")
+                edges_count = int(cur.fetchone()[0])
+    return {
+        "aliases_count": aliases_count,
+        "nodes_count": nodes_count,
+        "edges_count": edges_count,
+    }

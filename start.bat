@@ -9,6 +9,9 @@ echo   Iniciando Ultron AI Discord Bot
 echo ==========================================
 
 echo [1/3] Verificando servicio de Ollama en http://localhost:11434 ...
+set OLLAMA_FLASH_ATTENTION=1
+set OLLAMA_KV_CACHE_TYPE=q8_0
+set OLLAMA_KEEP_ALIVE=3m
 curl -s -f http://localhost:11434/api/version >nul 2>&1
 if not errorlevel 1 goto ollama_ok
 

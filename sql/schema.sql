@@ -376,3 +376,102 @@ ON CONFLICT (key) DO NOTHING;
 INSERT INTO bot_config (key, value)
 VALUES ('voice_reply_mode', 'wake')
 ON CONFLICT (key) DO NOTHING;
+
+-- Tabla v5: Conocimiento aprendido desde la web (persistente, enriquecible y buscable con RAG híbrido)
+CREATE TABLE IF NOT EXISTS web_knowledge (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id BIGINT,
+    scope_guild_id BIGINT NOT NULL DEFAULT 0,
+    topic TEXT NOT NULL,
+    topic_norm TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    key_facts TEXT,
+    source_urls TEXT[] NOT NULL DEFAULT '{}',
+    queries_used TEXT[] NOT NULL DEFAULT '{}',
+    category TEXT NOT NULL DEFAULT 'general',
+    time_sensitive BOOLEAN NOT NULL DEFAULT FALSE,
+    confidence REAL NOT NULL DEFAULT 0.85,
+    times_enriched INTEGER NOT NULL DEFAULT 1,
+    embedding BYTEA,
+    embedding_dim INTEGER,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE (scope_guild_id, topic_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_web_knowledge_guild_updated
+    ON web_knowledge (guild_id, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_web_knowledge_fts
+    ON web_knowledge USING GIN (
+        to_tsvector(
+            'spanish',
+            COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_facts, '')
+        )
+    );
+
+-- Tablas v6: Identidades ("quién es quién") y Red de Conocimientos (Knowledge Graph)
+
+CREATE TABLE IF NOT EXISTS user_aliases (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id BIGINT,
+    scope_guild_id BIGINT NOT NULL DEFAULT 0,
+    discord_user_id BIGINT NOT NULL REFERENCES users(discord_user_id) ON DELETE CASCADE,
+    alias TEXT NOT NULL,
+    alias_norm TEXT NOT NULL,
+    alias_type TEXT NOT NULL DEFAULT 'nickname',
+    source TEXT NOT NULL DEFAULT 'auto',
+    created_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE (scope_guild_id, discord_user_id, alias_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_user_aliases_lookup
+    ON user_aliases (scope_guild_id, alias_norm);
+
+CREATE TABLE IF NOT EXISTS kg_nodes (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id BIGINT,
+    scope_guild_id BIGINT NOT NULL DEFAULT 0,
+    name TEXT NOT NULL,
+    name_norm TEXT NOT NULL,
+    node_type TEXT NOT NULL DEFAULT 'concept',
+    discord_user_id BIGINT REFERENCES users(discord_user_id) ON DELETE SET NULL,
+    summary TEXT,
+    aliases TEXT[] NOT NULL DEFAULT '{}',
+    mention_count INTEGER NOT NULL DEFAULT 1,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE (scope_guild_id, name_norm)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_nodes_user
+    ON kg_nodes (discord_user_id) WHERE discord_user_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_kg_nodes_fts
+    ON kg_nodes USING GIN (
+        to_tsvector('spanish', COALESCE(name, '') || ' ' || COALESCE(summary, ''))
+    );
+
+CREATE TABLE IF NOT EXISTS kg_edges (
+    id BIGSERIAL PRIMARY KEY,
+    guild_id BIGINT,
+    scope_guild_id BIGINT NOT NULL DEFAULT 0,
+    source_node_id BIGINT NOT NULL REFERENCES kg_nodes(id) ON DELETE CASCADE,
+    relation TEXT NOT NULL,
+    relation_norm TEXT NOT NULL,
+    target_node_id BIGINT NOT NULL REFERENCES kg_nodes(id) ON DELETE CASCADE,
+    evidence TEXT,
+    confidence REAL NOT NULL DEFAULT 0.85,
+    weight INTEGER NOT NULL DEFAULT 1,
+    source TEXT NOT NULL DEFAULT 'auto',
+    superseded BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at TIMESTAMP DEFAULT NOW(),
+    updated_at TIMESTAMP DEFAULT NOW(),
+    UNIQUE (scope_guild_id, source_node_id, relation_norm, target_node_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_kg_edges_source
+    ON kg_edges (source_node_id, confidence DESC) WHERE NOT superseded;
+
+CREATE INDEX IF NOT EXISTS idx_kg_edges_target
+    ON kg_edges (target_node_id, confidence DESC) WHERE NOT superseded;

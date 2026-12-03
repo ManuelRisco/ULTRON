@@ -14,6 +14,7 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 import database
+from ollama_client import ollama_chat, ollama_embed
 
 load_dotenv()
 
@@ -93,6 +94,8 @@ class MemoryService:
             "OLLAMA_MODEL", "huihui_ai/qwen2.5-abliterate:14b"
         )
         self.embed_model = embed_model or os.getenv("OLLAMA_EMBED_MODEL", "bge-m3")
+        self.num_ctx = max(4096, int(os.getenv("OLLAMA_NUM_CTX", "8192") or 8192))
+        self.embed_keep_alive = os.getenv("OLLAMA_EMBED_KEEP_ALIVE", "90s").strip() or "90s"
         raw_root = self.base_url.strip().rstrip("/")
         if raw_root.endswith("/v1"):
             raw_root = raw_root[:-3]
@@ -163,11 +166,13 @@ class MemoryService:
 
         truncated = clean_text[:3000]
         try:
-            resp = await self.client.embeddings.create(
+            raw_vec = await ollama_embed(
+                truncated,
                 model=self.embed_model,
-                input=truncated,
+                keep_alive=self.embed_keep_alive,
+                base_url=self.base_url,
             )
-            vec = np.asarray(resp.data[0].embedding, dtype=np.float32)
+            vec = np.asarray(raw_vec, dtype=np.float32)
             norm = float(np.linalg.norm(vec))
             if norm > 0.0:
                 vec = vec / norm
@@ -188,6 +193,44 @@ class MemoryService:
         except Exception:
             return None
 
+    async def retrieve_web_knowledge(
+        self,
+        guild_id: int | None,
+        query_text: str,
+        top_k: int = 4,
+        min_score: float = 0.28,
+    ) -> list[dict[str, Any]]:
+        """Busca conocimiento verificado de internet guardado en PostgreSQL mediante RAG híbrido."""
+        clean_query = re.sub(r"\s+", " ", query_text or "").strip()
+        if not clean_query:
+            return []
+
+        rows_task = asyncio.to_thread(
+            database.get_web_knowledge_for_search, guild_id, clean_query
+        )
+        emb_task = self.get_embedding(clean_query)
+        rows, (q_bytes, q_dim) = await asyncio.gather(rows_task, emb_task)
+        q_vec = self._decode_embedding(q_bytes, q_dim)
+
+        scored: list[dict[str, Any]] = []
+        for row in rows:
+            w_vec = self._decode_embedding(row.get("embedding"), row.get("embedding_dim"))
+            sem_score = (
+                max(0.0, float(np.dot(q_vec, w_vec)))
+                if q_vec is not None and w_vec is not None and q_vec.size == w_vec.size
+                else 0.0
+            )
+            lex_score = min(1.0, float(row.get("fts_rank") or 0.0) * 2.5)
+            score = (0.75 * sem_score) + (0.25 * lex_score)
+
+            item = dict(row)
+            item.pop("embedding", None)
+            item["score"] = round(score, 4)
+            scored.append(item)
+
+        scored.sort(key=lambda x: x["score"], reverse=True)
+        return [item for item in scored if item["score"] >= min_score][:top_k]
+
     async def retrieve_relevant_memory(
         self,
         channel_id: int,
@@ -196,9 +239,10 @@ class MemoryService:
         top_episodes: int = 3,
         top_lore: int = 5,
         top_training: int = 3,
+        top_web: int = 3,
         min_episode_score: float = 0.28,
     ) -> dict[str, Any]:
-        """Recupera perfil del canal, episodios, lore y ejemplos enseñados con búsqueda híbrida."""
+        """Recupera perfil del canal, episodios, lore, ejemplos enseñados y conocimiento web con búsqueda híbrida."""
         clean_query = re.sub(r"\s+", " ", query_text or "").strip()
 
         profile_task = asyncio.to_thread(database.get_channel_profile, channel_id)
@@ -211,14 +255,17 @@ class MemoryService:
         training_task = asyncio.to_thread(
             database.get_training_examples_for_search, guild_id, clean_query
         )
+        web_task = asyncio.to_thread(
+            database.get_web_knowledge_for_search, guild_id, clean_query
+        )
         emb_task = (
             self.get_embedding(clean_query)
             if clean_query
             else asyncio.sleep(0, result=(None, None))
         )
 
-        channel_profile, ep_rows, lore_rows, training_rows, (q_bytes, q_dim) = await asyncio.gather(
-            profile_task, episodes_task, lore_task, training_task, emb_task
+        channel_profile, ep_rows, lore_rows, training_rows, web_rows, (q_bytes, q_dim) = await asyncio.gather(
+            profile_task, episodes_task, lore_task, training_task, web_task, emb_task
         )
         q_vec = self._decode_embedding(q_bytes, q_dim)
 
@@ -305,11 +352,35 @@ class MemoryService:
                 ex for ex in scored_training if ex["score"] >= 0.30
             ][:top_training]
 
+        selected_web: list[dict[str, Any]] = []
+        if clean_query and web_rows and top_web > 0:
+            scored_web: list[dict[str, Any]] = []
+            for row in web_rows:
+                w_vec = self._decode_embedding(row.get("embedding"), row.get("embedding_dim"))
+                sem_score = (
+                    max(0.0, float(np.dot(q_vec, w_vec)))
+                    if q_vec is not None and w_vec is not None and q_vec.size == w_vec.size
+                    else 0.0
+                )
+                lex_score = min(1.0, float(row.get("fts_rank") or 0.0) * 2.5)
+                score = (0.75 * sem_score) + (0.25 * lex_score)
+
+                item = dict(row)
+                item.pop("embedding", None)
+                item["score"] = round(score, 4)
+                scored_web.append(item)
+
+            scored_web.sort(key=lambda x: x["score"], reverse=True)
+            selected_web = [
+                wk for wk in scored_web if wk["score"] >= 0.30
+            ][:top_web]
+
         return {
             "channel_profile": channel_profile,
             "episodes": selected_episodes,
             "lore": selected_lore,
             "training_examples": selected_training,
+            "web_knowledge": selected_web,
         }
 
     @staticmethod
@@ -468,16 +539,18 @@ class MemoryService:
 
         parsed: dict[str, Any] | None = None
         try:
-            resp = await self.client.chat.completions.create(
-                model=self.chat_model,
-                messages=[
+            raw_resp = await ollama_chat(
+                [
                     {"role": "system", "content": system_instruction},
                     {"role": "user", "content": user_prompt},
                 ],
+                model=self.chat_model,
                 temperature=0.2,
                 max_tokens=900,
+                num_ctx=self.num_ctx,
+                base_url=self.base_url,
             )
-            parsed = _parse_json_object(resp.choices[0].message.content or "")
+            parsed = _parse_json_object(raw_resp)
         except Exception as exc:
             logger.warning("Error consolidando bloque en canal %s: %s", channel_id, exc)
 
@@ -606,16 +679,18 @@ class MemoryService:
 
         parsed: dict[str, Any] | None = None
         try:
-            resp = await self.client.chat.completions.create(
-                model=self.chat_model,
-                messages=[
+            raw_resp = await ollama_chat(
+                [
                     {"role": "system", "content": system_instruction},
                     {"role": "user", "content": user_prompt},
                 ],
+                model=self.chat_model,
                 temperature=0.2,
                 max_tokens=600,
+                num_ctx=self.num_ctx,
+                base_url=self.base_url,
             )
-            parsed = _parse_json_object(resp.choices[0].message.content or "")
+            parsed = _parse_json_object(raw_resp)
         except Exception as exc:
             logger.warning("Error actualizando perfil del canal %s: %s", channel_id, exc)
 

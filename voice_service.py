@@ -451,6 +451,8 @@ class VoiceManager:
         if vc.is_playing():
             vc.stop()
         await vc.disconnect(force=True)
+        if not self.has_active_voice_connections():
+            await self.voice_cloning.unload_whisper()
         return True
 
     async def close_all(self) -> None:

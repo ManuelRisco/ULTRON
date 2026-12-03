@@ -124,7 +124,34 @@ _AUTONOMOUS_ON_RE = re.compile(
     r"^(?:activa\s+(?:el\s+)?modo\s+autonomo|ponte\s+autonomo|modo\s+autonomo)\b"
 )
 _REMEMBER_FACT_RE = re.compile(
-    r"^(?:recuerda|acuerdate|anota|guarda)\s+(?:de\s+)?(?:que\s+)?(.+)$"
+    r"^(?:recuerda|acuerdate|anota|guarda|grabate|aprende|no\s+(?:te\s+)?olvides)\s+(?:bien\s+)?(?:de\s+)?(?:que\s+)?(.+)$"
+)
+_REMEMBER_TRAILING_RE = re.compile(
+    r"^(?:(?:esc[uú]chame|mira|oye|acu[eé]rdate|gr[aá]bate|an[oó]tate)\s+)?(.+?)"
+    r"[,.\s]+(?:no\s+(?:te\s+)?lo\s+olvides|no\s+olvides\s+(?:eso|esto)|acu[eé]rdate\s+(?:de\s+eso|bien)|recu[eé]rdalo|gr[aá]balo|an[oó]talo)[!.\s]*$",
+    re.IGNORECASE,
+)
+_LINK_ALIAS_NICK_RE = re.compile(
+    r"^(?:(?:apunta|anota|recuerda|sabe)\s+que\s+)?(?:a\s+)?(.+?)\s+le\s+(?:dicen|llaman)\s+[\"']?(.+?)[\"']?[!.\s]*$",
+    re.IGNORECASE,
+)
+_LINK_ALIAS_ROLE_RE = re.compile(
+    r"^(?:el\s+(?:apodo|alias|nombre(?:\s+real)?)\s+de\s+)(.+?)\s+es\s+[\"']?(.+?)[\"']?[!.\s]*$",
+    re.IGNORECASE,
+)
+_LINK_SELF_ALIAS_RE = re.compile(
+    r"^(?:mi\s+nombre\s+(?:real\s+)?es|ll[aá]mame|dime)\s+[\"']?([a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]{2,28})[\"']?[!.\s]*$",
+    re.IGNORECASE,
+)
+_LINK_MENTION_IS_RE = re.compile(
+    r"^(?:(?:apunta|anota|recuerda|sabe)\s+que\s+)?([a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]{2,28})\s+es\s+(<@!?\d+>|@[^\s,!?]+)[!.\s]*$",
+    re.IGNORECASE,
+)
+_WHO_IS_RE = re.compile(
+    r"^(?:quien\s+(?:es|era)|que\s+sabes\s+(?:de|sobre)|dime\s+(?:quien\s+es|que\s+sabes\s+de))\s+(.+?)[?.\s]*$"
+)
+_KG_OVERVIEW_RE = re.compile(
+    r"\b(?:red\s+de\s+conocimientos|tu\s+red\s+de\s+conocimientos|quien\s+es\s+quien(?:\s+en\s+(?:el\s+)?(?:server|servidor))?|lista\s+de\s+(?:apodos|alias|identidades))\b"
 )
 _TEACH_EXAMPLE_RE = re.compile(
     r"^(?:cuando|si)\s+(?:alguien\s+)?(?:te\s+)?(?:digan?|escriban?)\s+[\"']?(.+?)[\"']?\s+"
@@ -138,6 +165,12 @@ _BOT_THOUGHTS_RE = re.compile(
 )
 _BOT_STATUS_RE = re.compile(
     r"^(?:tu\s+estado|estado\s+del\s+bot|cuantos\s+mensajes\s+tienes|estadisticas\s+de\s+memoria)\b"
+)
+_WEB_KNOWLEDGE_LIST_RE = re.compile(
+    r"\b(?:que\s+(?:sabes|aprendiste|has\s+aprendido)\s+(?:de\s+|en\s+)?(?:la\s+)?(?:internet|web)"
+    r"|que\s+(?:investigaste|buscaste)"
+    r"|conocimiento\s+(?:de\s+la\s+|en\s+la\s+)?web"
+    r"|tus\s+fuentes\s+de\s+internet)\b"
 )
 
 
@@ -289,11 +322,59 @@ def detect_natural_intent(
         if len(inp) >= 2 and len(out) >= 2:
             return {"intent": "teach_example", "input_text": inp, "ideal_response": out}
 
-    m_rem = _REMEMBER_FACT_RE.search(cmd_raw)
+    m_link_self = _LINK_SELF_ALIAS_RE.match(cmd_raw)
+    if m_link_self:
+        alias = m_link_self.group(1).strip(" .")
+        if len(alias) >= 2:
+            return {"intent": "link_identity", "target_self": True, "target_query": None, "alias": alias, "alias_type": "real_name"}
+
+    m_link_mention = _LINK_MENTION_IS_RE.match(cmd_raw)
+    if m_link_mention:
+        alias = m_link_mention.group(1).strip(" .")
+        target = m_link_mention.group(2).strip(" .")
+        return {"intent": "link_identity", "target_self": False, "target_query": target, "alias": alias, "alias_type": "nickname"}
+
+    m_link_nick = _LINK_ALIAS_NICK_RE.match(cmd_raw)
+    if m_link_nick:
+        target = _clean_target_name(m_link_nick.group(1))
+        alias = m_link_nick.group(2).strip(" .")
+        if target and len(alias) >= 2:
+            return {"intent": "link_identity", "target_self": False, "target_query": target, "alias": alias, "alias_type": "nickname"}
+
+    m_link_role = _LINK_ALIAS_ROLE_RE.match(cmd_raw)
+    if m_link_role:
+        target = _clean_target_name(m_link_role.group(1))
+        alias = m_link_role.group(2).strip(" .")
+        if target and len(alias) >= 2:
+            return {"intent": "link_identity", "target_self": False, "target_query": target, "alias": alias, "alias_type": "real_name"}
+
+    m_rem = _REMEMBER_FACT_RE.match(cmd_norm)
     if m_rem and not cmd_norm.endswith("?"):
         fact = m_rem.group(1).strip(" .")
-        if len(fact) >= 4:
-            return {"intent": "remember_fact", "fact": fact}
+        # Recupera la versión original sin perder tildes si solo difiere en longitud mínima
+        m_rem_raw = re.match(
+            r"^(?:recuerda|acu[eé]rdate|anota|guarda|gr[aá]bate|aprende|no\s+(?:te\s+)?olvides)\s+(?:bien\s+)?(?:de\s+)?(?:que\s+)?(.+)$",
+            cmd_raw,
+            re.IGNORECASE,
+        )
+        raw_fact = (m_rem_raw.group(1).strip(" .") if m_rem_raw else fact)
+        if len(raw_fact) >= 4:
+            return {"intent": "remember_fact", "fact": raw_fact}
+
+    m_rem_trail = _REMEMBER_TRAILING_RE.match(cmd_raw)
+    if m_rem_trail and not cmd_norm.endswith("?"):
+        raw_fact = m_rem_trail.group(1).strip(" .")
+        if len(raw_fact) >= 4:
+            return {"intent": "remember_fact", "fact": raw_fact}
+
+    if _KG_OVERVIEW_RE.search(cmd_norm):
+        return {"intent": "kg_overview"}
+
+    m_who_is = _WHO_IS_RE.match(cmd_norm)
+    if m_who_is:
+        t_q = m_who_is.group(1).strip(" ?.!,")
+        if len(t_q) >= 2 and len(t_q) <= 45:
+            return {"intent": "who_is", "target_query": t_q}
 
     if _CHANNEL_SUMMARY_RE.search(cmd_norm):
         return {"intent": "channel_summary"}
@@ -301,5 +382,7 @@ def detect_natural_intent(
         return {"intent": "bot_thoughts"}
     if _BOT_STATUS_RE.search(cmd_norm):
         return {"intent": "bot_status"}
+    if _WEB_KNOWLEDGE_LIST_RE.search(cmd_norm):
+        return {"intent": "web_knowledge_list"}
 
     return None

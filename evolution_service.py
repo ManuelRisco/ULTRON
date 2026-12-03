@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from openai import AsyncOpenAI
 
 import database
+from ollama_client import ollama_chat
 
 load_dotenv()
 
@@ -61,6 +62,7 @@ class EvolutionService:
             api_key="ollama",
             timeout=timeout,
         )
+        self.num_ctx = max(4096, int(os.getenv("OLLAMA_NUM_CTX", "8192") or 8192))
         self._evo_lock = asyncio.Lock()
 
     async def close(self) -> None:
@@ -162,16 +164,18 @@ class EvolutionService:
                 f"Últimos mensajes del chat:\n" + ("\n".join(transcript_lines) or "(sin mensajes recientes)")
             )
 
-            resp = await self.client.chat.completions.create(
-                model=self.model,
-                messages=[
+            raw_resp = await ollama_chat(
+                [
                     {"role": "system", "content": sys_inst},
                     {"role": "user", "content": user_ctx},
                 ],
+                model=self.model,
                 temperature=0.55,
                 max_tokens=1100,
+                num_ctx=self.num_ctx,
+                base_url=self.base_url,
             )
-            parsed = _parse_json_object(resp.choices[0].message.content or "")
+            parsed = _parse_json_object(raw_resp)
             if not parsed:
                 return {"evolved": False, "reason": "invalid_json", "version": settings["version"]}
 
@@ -264,16 +268,18 @@ class EvolutionService:
             )
 
             try:
-                resp = await self.client.chat.completions.create(
-                    model=self.model,
-                    messages=[
+                raw_resp = await ollama_chat(
+                    [
                         {"role": "system", "content": sys_inst},
                         {"role": "user", "content": user_ctx},
                     ],
+                    model=self.model,
                     temperature=0.25,
                     max_tokens=450,
+                    num_ctx=self.num_ctx,
+                    base_url=self.base_url,
                 )
-                parsed = _parse_json_object(resp.choices[0].message.content or "")
+                parsed = _parse_json_object(raw_resp)
                 if not parsed:
                     continue
 

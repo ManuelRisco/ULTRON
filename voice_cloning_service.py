@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import time
 import uuid
 from pathlib import Path
@@ -12,10 +13,7 @@ from typing import Any
 import edge_tts
 import imageio_ffmpeg
 import numpy as np
-import soundfile as sf
-import torch
 from dotenv import load_dotenv
-from scipy.signal import resample_poly
 
 load_dotenv()
 
@@ -146,10 +144,12 @@ class VoiceCloningService:
             if xtts_idle_seconds is not None
             else int(os.getenv("XTTS_IDLE_UNLOAD_SECONDS", "180"))
         )
+        self.whisper_idle_seconds = int(os.getenv("WHISPER_IDLE_UNLOAD_SECONDS", "240"))
         self.ffmpeg_exe = resolve_ffmpeg_executable()
 
         self._whisper = None
         self._whisper_lock = asyncio.Lock()
+        self._last_whisper_used = 0.0
         self._xtts = None
         self._xtts_device = "cpu"
         self._xtts_lock = asyncio.Lock()
@@ -195,6 +195,8 @@ class VoiceCloningService:
         if rms < 0.0035:
             return "", duration
 
+        from scipy.signal import resample_poly
+
         audio_16k = resample_poly(mono, 1, 3).astype(np.float32)
         peak = float(np.max(np.abs(audio_16k))) if audio_16k.size else 0.0
         if 0.003 < peak < 0.55:
@@ -219,6 +221,7 @@ class VoiceCloningService:
                 return re.sub(r"\s+", " ", " ".join(texts)).strip()
 
             transcript = await asyncio.to_thread(_run_stt)
+            self._last_whisper_used = time.monotonic()
 
         if not transcript:
             return "", duration
@@ -238,6 +241,9 @@ class VoiceCloningService:
         mono, raw_duration = self._pcm_48k_stereo_to_mono_f32(pcm_bytes)
         if raw_duration < 1.2:
             return None, raw_duration
+
+        from scipy.signal import resample_poly
+        import soundfile as sf
 
         audio_24k = resample_poly(mono, 1, 2).astype(np.float32)
         energy = np.abs(audio_24k)
@@ -276,6 +282,8 @@ class VoiceCloningService:
         if self._xtts is not None:
             return self._xtts
 
+        import soundfile as sf
+        import torch
         import torchaudio
 
         if not getattr(torchaudio, "_ultron_sf_patched", False):
@@ -338,6 +346,8 @@ class VoiceCloningService:
         sample_paths: list[str],
     ) -> Path:
         """Genera audio en español imitando la voz de las muestras WAV indicadas."""
+        import soundfile as sf
+
         valid_samples = [p for p in sample_paths if p and Path(p).is_file()]
         if not valid_samples:
             raise FileNotFoundError("No hay muestras WAV válidas para clonar esa voz.")
@@ -406,9 +416,30 @@ class VoiceCloningService:
                 self._xtts = None
                 self._last_xtts_used = 0.0
                 gc.collect()
-                if torch.cuda.is_available():
-                    torch.cuda.empty_cache()
+                if "torch" in sys.modules:
+                    torch_mod = sys.modules["torch"]
+                    if torch_mod.cuda.is_available():
+                        torch_mod.cuda.empty_cache()
                 logger.info("Modelo XTTS-v2 descargado de RAM/VRAM.")
+
+    async def unload_whisper_if_idle(self) -> None:
+        """Libera faster-whisper de RAM tras inactividad sin voz."""
+        if self._whisper is None or self._whisper_lock.locked():
+            return
+        if (
+            self._last_whisper_used
+            and (time.monotonic() - self._last_whisper_used) >= self.whisper_idle_seconds
+        ):
+            await self.unload_whisper()
+
+    async def unload_whisper(self) -> None:
+        """Descarga explícitamente faster-whisper de memoria RAM."""
+        async with self._whisper_lock:
+            if self._whisper is not None:
+                self._whisper = None
+                self._last_whisper_used = 0.0
+                gc.collect()
+                logger.info("Modelo faster-whisper descargado de RAM.")
 
     def delete_user_voice_files(self, user_id: int) -> None:
         """Borra las muestras locales WAV del usuario indicado."""

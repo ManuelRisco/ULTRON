@@ -1,0 +1,558 @@
+import re
+import time
+import unicodedata
+from typing import Any
+
+import database
+
+_STOPWORDS = frozenset(
+    {
+        "para",
+        "como",
+        "cuando",
+        "donde",
+        "quien",
+        "quienes",
+        "cual",
+        "cuales",
+        "porque",
+        "pero",
+        "este",
+        "esta",
+        "esto",
+        "estos",
+        "estas",
+        "ese",
+        "esa",
+        "eso",
+        "esos",
+        "esas",
+        "aquel",
+        "aquella",
+        "algo",
+        "nada",
+        "todo",
+        "todos",
+        "todas",
+        "alguien",
+        "nadie",
+        "siempre",
+        "nunca",
+        "ahora",
+        "ayer",
+        "hoy",
+        "manana",
+        "bien",
+        "mal",
+        "muy",
+        "mas",
+        "menos",
+        "aqui",
+        "alla",
+        "entre",
+        "sobre",
+        "desde",
+        "hasta",
+        "hacia",
+        "tienen",
+        "tiene",
+        "tengo",
+        "trabaja",
+        "vago",
+        "juega",
+        "jugando",
+        "dijo",
+        "dice",
+        "dicen",
+        "sabe",
+        "sabes",
+        "creo",
+        "bueno",
+        "claro",
+        "obvio",
+        "ultron",
+        "ultro",
+        "bot",
+        "casa",
+        "hora",
+        "horas",
+        "dias",
+        "meses",
+        "anos",
+        "poco",
+        "mucho",
+        "gente",
+        "chicos",
+        "amigo",
+        "amigos",
+        "mano",
+        "causa",
+        "weon",
+        "wevon",
+        "ctmr",
+        "server",
+        "servidor",
+        "canal",
+        "general",
+        "internet",
+        "web",
+        "voz",
+        "llamada",
+        "juego",
+        "juegos",
+        "discord",
+        "minecraft",
+        "valorant",
+        "dota",
+    }
+)
+
+
+def normalize_text(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (text or "").lower())
+    without_accents = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", " ", without_accents).strip()
+
+
+def derive_safe_stems(username: str | None, display_name: str | None) -> list[str]:
+    """Deriva variantes seguras (ej. piero_tp / Piero_SK -> piero, sebastian -> sebas)."""
+    candidates: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: str) -> None:
+        v = normalize_text(val)
+        if not v or len(v) < 4 or v in _STOPWORDS or v in seen:
+            return
+        if v.isdigit():
+            return
+        seen.add(v)
+        candidates.append(v)
+
+    for raw in (display_name or "", username or ""):
+        raw_clean = (raw or "").strip()
+        if not raw_clean:
+            continue
+        _add(raw_clean)
+        norm_full = normalize_text(raw_clean)
+        if norm_full:
+            _add(norm_full)
+            for part in norm_full.split():
+                if len(part) >= 4:
+                    _add(part)
+                no_digits = re.sub(r"\d+$", "", part).strip()
+                if len(no_digits) >= 4:
+                    _add(no_digits)
+                    collapsed = re.sub(r"(.)\1{2,}", r"\1\1", no_digits)
+                    if len(collapsed) >= 4:
+                        _add(collapsed)
+                    if no_digits.startswith("sebast"):
+                        _add("sebas")
+                        _add("sebastian")
+                    elif no_digits.startswith(("fabrizz", "fabric")):
+                        _add("fabri")
+                    elif no_digits.startswith(("fernan", "fernnan")):
+                        _add("fernan")
+                    elif no_digits.startswith("josemar"):
+                        _add("josema")
+
+    return candidates
+
+
+class KnowledgeGraphService:
+    """Motor ligero de identidades ('quién es quién') y red de conocimientos (Knowledge Graph)."""
+
+    def __init__(self, cache_ttl_seconds: float = 180.0) -> None:
+        self._cache_ttl = cache_ttl_seconds
+        self._cache: dict[int, tuple[float, dict[str, Any]]] = {}
+
+    def invalidate_cache(self, guild_id: int | None = None) -> None:
+        if guild_id is None:
+            self._cache.clear()
+        else:
+            self._cache.pop(int(guild_id), None)
+            self._cache.pop(0, None)
+
+    def _get_guild_index(self, guild_id: int | None) -> dict[str, Any]:
+        scope_key = int(guild_id) if guild_id is not None else 0
+        now = time.monotonic()
+        cached = self._cache.get(scope_key)
+        if cached and (now - cached[0]) <= self._cache_ttl:
+            return cached[1]
+
+        users = database.get_all_users(limit=300)
+        aliases_map = database.get_user_aliases_map(guild_id)
+        kg_nodes = database.get_kg_nodes_for_guild(guild_id, limit=300)
+
+        users_by_id: dict[int, dict[str, Any]] = {}
+        token_to_uids: dict[str, list[int]] = {}
+        user_display_aliases: dict[int, list[str]] = {}
+
+        def _index_user_token(tok: str, uid: int) -> None:
+            norm = normalize_text(tok)
+            if not norm or len(norm) < 3 or norm in _STOPWORDS:
+                return
+            lst = token_to_uids.setdefault(norm, [])
+            if uid not in lst:
+                lst.append(uid)
+
+        for u in users:
+            uid = int(u["discord_user_id"])
+            users_by_id[uid] = u
+            dname = u.get("display_name") or u.get("username") or str(uid)
+            uname = u.get("username") or ""
+            _index_user_token(dname, uid)
+            _index_user_token(uname, uid)
+            for stem in derive_safe_stems(uname, dname):
+                _index_user_token(stem, uid)
+
+            db_aliases = aliases_map.get(uid) or []
+            labels: list[str] = []
+            for a in db_aliases:
+                al = str(a.get("alias") or "").strip()
+                if al and al not in labels:
+                    labels.append(al)
+                _index_user_token(al, uid)
+            user_display_aliases[uid] = labels
+
+        node_token_to_ids: dict[str, list[int]] = {}
+        nodes_by_id: dict[int, dict[str, Any]] = {}
+        for node in kg_nodes:
+            nid = int(node["id"])
+            nodes_by_id[nid] = node
+            for cand in [node.get("name") or ""] + list(node.get("aliases") or []):
+                norm = normalize_text(str(cand))
+                if not norm or len(norm) < 3 or norm in _STOPWORDS:
+                    continue
+                nl = node_token_to_ids.setdefault(norm, [])
+                if nid not in nl:
+                    nl.append(nid)
+
+        idx = {
+            "users_by_id": users_by_id,
+            "token_to_uids": token_to_uids,
+            "user_display_aliases": user_display_aliases,
+            "nodes_by_id": nodes_by_id,
+            "node_token_to_ids": node_token_to_ids,
+        }
+        self._cache[scope_key] = (now, idx)
+        return idx
+
+    def bootstrap_from_existing_db(self, guild_id: int | None) -> dict[str, int]:
+        """Puebla nodos persona y aliases seguros desde users + user_profiles sin llamadas LLM."""
+        users = database.get_all_users(limit=300)
+        if not users:
+            return {"nodes": 0, "aliases": 0}
+        profiles = database.get_user_profiles([int(u["discord_user_id"]) for u in users])
+
+        node_count = 0
+        alias_count = 0
+        for u in users:
+            uid = int(u["discord_user_id"])
+            dname = (u.get("display_name") or u.get("username") or f"Usuario {uid}").strip()
+            uname = (u.get("username") or "").strip()
+            prof = profiles.get(uid)
+            summary = prof.get("personality_summary") if prof else None
+
+            stems = derive_safe_stems(uname, dname)
+            all_aliases = list(dict.fromkeys([dname, uname] + stems))
+            database.upsert_kg_node(
+                guild_id=guild_id,
+                name=dname,
+                node_type="person",
+                discord_user_id=uid,
+                summary=summary,
+                aliases=[a for a in all_aliases if a],
+            )
+            node_count += 1
+
+            for stem in stems:
+                if normalize_text(stem) != normalize_text(dname):
+                    res = database.add_user_alias(
+                        guild_id=guild_id,
+                        discord_user_id=uid,
+                        alias=stem,
+                        alias_type="derived",
+                        source="auto",
+                    )
+                    if res is not None:
+                        alias_count += 1
+
+        self.invalidate_cache(guild_id)
+        return {"nodes": node_count, "aliases": alias_count}
+
+    def resolve_entities_in_text(
+        self,
+        guild_id: int | None,
+        text: str,
+        guild_members: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Detecta qué usuarios del servidor y nodos del grafo se mencionan en texto libre (sin @)."""
+        norm_text = normalize_text(text)
+        if not norm_text:
+            return {"user_ids": [], "node_ids": [], "matched_names": [], "identity_hints": []}
+
+        padded = f" {norm_text} "
+        idx = self._get_guild_index(guild_id)
+        token_to_uids: dict[str, list[int]] = dict(idx["token_to_uids"])
+        users_by_id: dict[int, dict[str, Any]] = dict(idx["users_by_id"])
+
+        for member in guild_members or []:
+            if getattr(member, "bot", False):
+                continue
+            uid = int(member.id)
+            dname = getattr(member, "display_name", None) or getattr(member, "name", str(uid))
+            uname = getattr(member, "name", "") or ""
+            if uid not in users_by_id:
+                users_by_id[uid] = {
+                    "discord_user_id": uid,
+                    "display_name": dname,
+                    "username": uname,
+                }
+            for cand in [dname, uname] + derive_safe_stems(uname, dname):
+                cn = normalize_text(cand)
+                if cn and len(cn) >= 3 and cn not in _STOPWORDS:
+                    lst = token_to_uids.setdefault(cn, [])
+                    if uid not in lst:
+                        lst.append(uid)
+
+        matched_user_ids: list[int] = []
+        matched_node_ids: list[int] = []
+        matched_names: list[str] = []
+        identity_hints: list[str] = []
+
+        # Coincidencia por frase completa con límites de palabra
+        for tok, uids in token_to_uids.items():
+            if len(tok) < 3 or f" {tok} " not in padded:
+                continue
+            # Si hay ambigüedad entre muchos usuarios solo para apodo genérico, prioriza máx 2
+            for uid in uids[:2]:
+                if uid not in matched_user_ids:
+                    matched_user_ids.append(uid)
+
+        for tok, nids in idx["node_token_to_ids"].items():
+            if len(tok) < 4 or f" {tok} " not in padded:
+                continue
+            for nid in nids[:2]:
+                if nid not in matched_node_ids:
+                    matched_node_ids.append(nid)
+
+        for uid in matched_user_ids:
+            u = users_by_id.get(uid) or {}
+            dname = str(u.get("display_name") or u.get("username") or uid)
+            if dname not in matched_names:
+                matched_names.append(dname)
+            al_list = [
+                a
+                for a in (idx["user_display_aliases"].get(uid) or [])
+                if normalize_text(a) != normalize_text(dname)
+            ]
+            if al_list:
+                identity_hints.append(f"{dname} (también conocido como: {', '.join(al_list[:4])})")
+            else:
+                uname = str(u.get("username") or "").strip()
+                if uname and normalize_text(uname) != normalize_text(dname):
+                    identity_hints.append(f"{dname} (@{uname})")
+
+        for nid in matched_node_ids:
+            node = idx["nodes_by_id"].get(nid)
+            if node:
+                nname = str(node.get("name") or "")
+                if nname and nname not in matched_names:
+                    matched_names.append(nname)
+
+        return {
+            "user_ids": matched_user_ids,
+            "node_ids": matched_node_ids,
+            "matched_names": matched_names,
+            "identity_hints": identity_hints,
+        }
+
+    def resolve_single_user(
+        self,
+        guild_id: int | None,
+        name_query: str,
+        guild_members: list[Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Resuelve un único miembro del servidor desde apodo, nombre real o username."""
+        q_norm = normalize_text((name_query or "").lstrip("@"))
+        if not q_norm or q_norm in _STOPWORDS:
+            return None
+
+        idx = self._get_guild_index(guild_id)
+        users_by_id: dict[int, dict[str, Any]] = dict(idx["users_by_id"])
+        token_to_uids: dict[str, list[int]] = dict(idx["token_to_uids"])
+
+        for member in guild_members or []:
+            if getattr(member, "bot", False):
+                continue
+            uid = int(member.id)
+            dname = getattr(member, "display_name", None) or getattr(member, "name", str(uid))
+            uname = getattr(member, "name", "") or ""
+            users_by_id.setdefault(
+                uid, {"discord_user_id": uid, "display_name": dname, "username": uname}
+            )
+            for cand in [dname, uname] + derive_safe_stems(uname, dname):
+                cn = normalize_text(cand)
+                if cn and len(cn) >= 3 and cn not in _STOPWORDS:
+                    lst = token_to_uids.setdefault(cn, [])
+                    if uid not in lst:
+                        lst.append(uid)
+
+        exact_uids = token_to_uids.get(q_norm) or []
+        if exact_uids:
+            uid = exact_uids[0]
+            return users_by_id.get(uid) or {"discord_user_id": uid, "display_name": name_query}
+
+        # Coincidencia por subcadena si es lo suficientemente específica
+        if len(q_norm) >= 4:
+            for tok, uids in token_to_uids.items():
+                if (q_norm in tok or tok in q_norm) and len(uids) == 1:
+                    uid = uids[0]
+                    return users_by_id.get(uid) or {"discord_user_id": uid, "display_name": name_query}
+        return None
+
+    def get_compact_member_roster(
+        self,
+        guild_id: int | None,
+        guild_members: list[Any] | None = None,
+        limit: int = 25,
+    ) -> list[dict[str, Any]]:
+        """Devuelve un directorio compacto de miembros y sus apodos para el extractor LLM."""
+        idx = self._get_guild_index(guild_id)
+        roster: list[dict[str, Any]] = []
+        seen: set[int] = set()
+
+        for uid, u in idx["users_by_id"].items():
+            seen.add(uid)
+            dname = str(u.get("display_name") or u.get("username") or uid)
+            aliases = list(dict.fromkeys((idx["user_display_aliases"].get(uid) or []) + [u.get("username") or ""]))
+            aliases = [a for a in aliases if a and normalize_text(a) != normalize_text(dname)][:4]
+            roster.append({"discord_user_id": uid, "display_name": dname, "aliases": aliases})
+            if len(roster) >= limit:
+                return roster
+
+        for m in guild_members or []:
+            if getattr(m, "bot", False) or int(m.id) in seen:
+                continue
+            uid = int(m.id)
+            seen.add(uid)
+            dname = getattr(m, "display_name", None) or getattr(m, "name", str(uid))
+            roster.append({"discord_user_id": uid, "display_name": dname, "aliases": []})
+            if len(roster) >= limit:
+                break
+        return roster
+
+    def build_graph_context(
+        self,
+        guild_id: int | None,
+        query_text: str,
+        participant_ids: list[int],
+        guild_members: list[Any] | None = None,
+        max_chars: int = 1200,
+    ) -> tuple[str, list[int], list[str]]:
+        """Construye contexto 'quién es quién' + relaciones del grafo para las entidades activas."""
+        resolved = self.resolve_entities_in_text(guild_id, query_text, guild_members=guild_members)
+        expanded_user_ids = list(
+            dict.fromkeys(list(resolved["user_ids"]) + [int(x) for x in participant_ids if x is not None])
+        )[:10]
+
+        subgraph = database.get_kg_subgraph(
+            guild_id=guild_id,
+            node_ids=resolved["node_ids"],
+            user_ids=expanded_user_ids,
+            max_edges=24,
+        )
+
+        lines: list[str] = []
+        if resolved["identity_hints"]:
+            lines.append(
+                "Quién es quién (identidades y apodos detectados): "
+                + "; ".join(resolved["identity_hints"][:6])
+            )
+
+        edges = subgraph.get("edges") or []
+        if edges:
+            edge_strs: list[str] = []
+            for e in edges[:18]:
+                tag = "[confirmado] " if e.get("source") in ("manual", "correction") else ""
+                rel = str(e.get("relation") or "").replace("_", " ").strip()
+                edge_strs.append(f"- {tag}{e['source_name']} -> {rel} -> {e['target_name']}")
+            lines.append("Red de conocimientos y relaciones del servidor:\n" + "\n".join(edge_strs))
+
+        block = "\n".join(lines).strip()
+        if len(block) > max_chars:
+            block = block[: max_chars - 3].rstrip() + "..."
+        return block, expanded_user_ids, resolved["matched_names"]
+
+    def format_entity_dossier(
+        self,
+        guild_id: int | None,
+        query: str = "",
+        guild_members: list[Any] | None = None,
+    ) -> str:
+        """Devuelve un resumen legible de identidad y conexiones del grafo para Discord."""
+        clean_q = (query or "").strip()
+        if not clean_q:
+            stats = database.get_kg_stats(guild_id)
+            edges_sample = database.get_kg_subgraph(
+                guild_id=guild_id,
+                node_ids=[n["id"] for n in database.get_kg_nodes_for_guild(guild_id, limit=8)],
+                user_ids=[],
+                max_edges=14,
+            ).get("edges") or []
+            lines = [
+                f"**Red de Conocimientos e Identidades:** `{stats['nodes_count']}` nodos, `{stats['edges_count']}` conexiones activas, `{stats['aliases_count']}` apodos."
+            ]
+            if edges_sample:
+                lines.append("\n**Conexiones recientes:**")
+                for e in edges_sample[:12]:
+                    tag = " *(confirmado)*" if e.get("source") in ("manual", "correction") else ""
+                    rel = str(e.get("relation") or "").replace("_", " ")
+                    lines.append(f"- **{e['source_name']}** → _{rel}_ → **{e['target_name']}**{tag}")
+            else:
+                lines.append("\nTodavía no hay relaciones guardadas. Iré aprendiendo automáticamente o usa `!alias @usuario apodo`.")
+            return "\n".join(lines)
+
+        resolved_user = self.resolve_single_user(guild_id, clean_q, guild_members=guild_members)
+        resolved_all = self.resolve_entities_in_text(guild_id, clean_q, guild_members=guild_members)
+        user_ids = [int(resolved_user["discord_user_id"])] if resolved_user else list(resolved_all["user_ids"])
+        node_ids = list(resolved_all["node_ids"])
+
+        if not user_ids and not node_ids:
+            return f"No tengo ninguna ficha o nodo conectado en mi red para **{clean_q}**."
+
+        subgraph = database.get_kg_subgraph(guild_id, node_ids=node_ids, user_ids=user_ids, max_edges=20)
+        lines: list[str] = []
+
+        if resolved_user:
+            uid = int(resolved_user["discord_user_id"])
+            dname = resolved_user.get("display_name") or resolved_user.get("username") or str(uid)
+            aliases = database.get_aliases_for_users([uid], guild_id).get(uid) or []
+            facts = database.get_user_facts(uid)
+            profs = database.get_user_profiles([uid])
+            prof = profs.get(uid)
+            lines.append(f"**Quién es {dname}** (`@{resolved_user.get('username') or 'usuario'}`)")
+            if aliases:
+                lines.append(f"- **Apodos/alias conocidos:** {', '.join(aliases[:8])}")
+            if prof and prof.get("personality_summary"):
+                lines.append(f"- **Perfil:** {prof['personality_summary']}")
+            if facts:
+                fact_list = [f"`#{f['id']}` {f['fact']}" for f in list(reversed(facts))[:8]]
+                lines.append("- **Datos recordados:** " + " | ".join(fact_list))
+        else:
+            nodes = subgraph.get("nodes") or []
+            if nodes:
+                n = nodes[0]
+                lines.append(f"**Nodo en la red: {n['name']}** (`{n['node_type']}`)")
+                if n.get("summary"):
+                    lines.append(f"- {n['summary']}")
+
+        edges = subgraph.get("edges") or []
+        if edges:
+            lines.append("\n**Conexiones en la red de conocimientos:**")
+            for e in edges[:12]:
+                tag = " *(confirmado)*" if e.get("source") in ("manual", "correction") else ""
+                rel = str(e.get("relation") or "").replace("_", " ")
+                lines.append(f"- **{e['source_name']}** → _{rel}_ → **{e['target_name']}**{tag}")
+
+        return "\n".join(lines) if lines else f"No encontré detalles extra para **{clean_q}**."

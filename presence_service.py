@@ -510,6 +510,7 @@ class PresenceService:
         guild: discord.Guild | None,
         participant_ids: list[int],
         active_voice_channel_id: int | None = None,
+        include_voice: bool = True,
     ) -> str:
         """Contexto breve en tiempo real sobre voz, streams y juegos para inyectar a Qwen."""
         if guild is None:
@@ -518,20 +519,21 @@ class PresenceService:
         now = datetime.now()
         sections: list[str] = []
 
-        voice_lines: list[str] = []
-        all_voice = list(getattr(guild, "voice_channels", []) or []) + list(
-            getattr(guild, "stage_channels", []) or []
-        )
-        for vc in all_voice:
-            humans = [m for m in vc.members if not m.bot]
-            if not humans and vc.id != active_voice_channel_id:
-                continue
-            members_desc = [self._describe_voice_member(m, vc.id, now) for m in humans]
-            if members_desc:
-                here_tag = " [donde estás conectado]" if vc.id == active_voice_channel_id else ""
-                voice_lines.append(f"#{vc.name}{here_tag}: {'; '.join(members_desc)}")
-        if voice_lines:
-            sections.append("En canales de voz ahora: " + " | ".join(voice_lines[:3]))
+        if include_voice:
+            voice_lines: list[str] = []
+            all_voice = list(getattr(guild, "voice_channels", []) or []) + list(
+                getattr(guild, "stage_channels", []) or []
+            )
+            for vc in all_voice:
+                humans = [m for m in vc.members if not m.bot]
+                if not humans and vc.id != active_voice_channel_id:
+                    continue
+                members_desc = [self._describe_voice_member(m, vc.id, now) for m in humans]
+                if members_desc:
+                    here_tag = " [donde estás conectado]" if vc.id == active_voice_channel_id else ""
+                    voice_lines.append(f"#{vc.name}{here_tag}: {'; '.join(members_desc)}")
+            if voice_lines:
+                sections.append("En canales de voz ahora: " + " | ".join(voice_lines[:3]))
 
         activity_lines: list[str] = []
         for uid in participant_ids[:5]:
