@@ -24,8 +24,17 @@ _BOT_PREFIX_RE = re.compile(
     r"))+",
     re.IGNORECASE,
 )
+_FAKE_USER_TURN_RE = re.compile(r"\n+\s*\[[^\]\n]{1,40}\]\s*:\s*")
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
+
+
+def _clean_assistant_output(raw_text: str) -> str:
+    """Elimina prefijos meta y turnos falsos [Usuario]: generados por el LLM."""
+    cleaned = _BOT_PREFIX_RE.sub("", (raw_text or "").strip()).strip()
+    if cleaned:
+        cleaned = _FAKE_USER_TURN_RE.split(cleaned, maxsplit=1)[0].strip()
+    return cleaned
 
 
 def _truncate_text(text: str, max_chars: int) -> str:
@@ -387,7 +396,7 @@ class LLMService:
             max_tokens=220 if voice_mode else 1024,
         )
         raw_text = (response.choices[0].message.content or "").strip()
-        cleaned = _BOT_PREFIX_RE.sub("", raw_text).strip()
+        cleaned = _clean_assistant_output(raw_text)
         return cleaned or "..."
 
     async def generate_proactive_message(
@@ -427,7 +436,7 @@ class LLMService:
             max_tokens=220,
         )
         raw_text = (response.choices[0].message.content or "").strip()
-        cleaned = _BOT_PREFIX_RE.sub("", raw_text).strip()
+        cleaned = _clean_assistant_output(raw_text)
         return cleaned or "¿Y bien? ¿Todos vivos o ya los reemplazó una tostadora?"
 
     @staticmethod

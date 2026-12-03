@@ -56,9 +56,10 @@ def resolve_ffmpeg_executable() -> str:
 
 
 def clean_text_for_speech(text: str) -> str:
-    """Limpia prefijos de metadatos, URLs, bloques de código y markdown antes de sintetizar voz."""
+    """Limpia prefijos de metadatos, acotaciones, URLs, bloques de código y markdown antes de sintetizar voz."""
     txt = _SPEECH_META_PREFIX_RE.sub("", text or "")
     txt = _CODE_BLOCK_RE.sub(" ", txt)
+    txt = re.sub(r"(?m)^\s*\*[^*\n]{2,80}\*\s*$", " ", txt)
     txt = _URL_RE.sub(" ", txt)
     txt = _CUSTOM_EMOJI_RE.sub(r"\1", txt)
     txt = _MARKDOWN_RE.sub("", txt)

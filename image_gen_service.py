@@ -117,7 +117,7 @@ class ImageGenService:
         logger.info("Cargando pipeline de imágenes %s (fp16)...", self.model_id)
         pipe = AutoPipelineForText2Image.from_pretrained(
             self.model_id,
-            torch_dtype=torch.float16,
+            dtype=torch.float16,
             variant="fp16",
         )
         if hasattr(pipe, "safety_checker"):
@@ -157,10 +157,6 @@ class ImageGenService:
             image.save(buf, format="PNG")
             return buf.getvalue()
         finally:
-            try:
-                pipe.to("cpu")
-            except Exception:
-                pass
             self._pipe = None
             del pipe
             gc.collect()
