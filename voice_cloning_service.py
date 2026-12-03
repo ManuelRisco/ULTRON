@@ -182,20 +182,28 @@ class VoiceCloningService:
             return "", duration
 
         rms = float(np.sqrt(np.mean(np.square(mono))))
-        if rms < 0.006:
+        if rms < 0.0035:
             return "", duration
 
         audio_16k = resample_poly(mono, 1, 3).astype(np.float32)
+        peak = float(np.max(np.abs(audio_16k))) if audio_16k.size else 0.0
+        if 0.003 < peak < 0.55:
+            gain = min(0.65 / peak, 8.0)
+            audio_16k = np.clip(audio_16k * gain, -0.99, 0.99)
+
+        pad_sil = np.zeros(4000, dtype=np.float32)
+        padded_16k = np.concatenate([pad_sil, audio_16k, pad_sil])
 
         async with self._whisper_lock:
             def _run_stt() -> str:
                 model = self._ensure_whisper_sync()
                 segments, _ = model.transcribe(
-                    audio_16k,
+                    padded_16k,
                     language="es",
                     beam_size=2,
-                    vad_filter=True,
+                    vad_filter=False,
                     condition_on_previous_text=False,
+                    initial_prompt="Ultron, conversación en español en Discord.",
                 )
                 texts = [seg.text.strip() for seg in segments if seg.text and seg.text.strip()]
                 return re.sub(r"\s+", " ", " ".join(texts)).strip()

@@ -61,6 +61,9 @@ _SILENCE_PHRASE_RE = re.compile(
 _UNMUTE_PHRASE_RE = re.compile(
     r"\b(?:ya\s+puedes\s+hablar|puedes\s+hablar|vuelve\s+a\s+hablar|habla\s+(?:ya|de\s+nuevo|otra\s+vez|no\s*mas)|despierta|desmuteate)\b"
 )
+_TEXT_SPEAK_IN_VOICE_RE = re.compile(
+    r"^(?:habla(?:me|nos)?(?:\s+(?:ahora|ya|algo|en\s+voz))?|di\s+algo|saluda(?:nos)?|presentate)$"
+)
 _NEGATED_SILENCE_RE = re.compile(r"\bno\s+te\s+calles\b")
 _IMAGE_GEN_INTENT_RE = re.compile(
     r"^\s*(?:"
@@ -399,6 +402,7 @@ class UltronBot(commands.Bot):
         if (
             self.memory.is_channel_busy(channel_id)
             or self.memory.is_background_consolidation_busy()
+            or self.voice_manager.has_active_voice_connections()
         ):
             return
 
@@ -406,6 +410,7 @@ class UltronBot(commands.Bot):
             if (
                 self.memory.is_channel_busy(channel_id)
                 or self.memory.is_background_consolidation_busy()
+                or self.voice_manager.has_active_voice_connections()
             ):
                 return
             async with self.memory._bg_consolidation_lock:
@@ -1520,14 +1525,13 @@ async def on_message(message: discord.Message) -> None:
                                     do_search=needs_search,
                                 )
 
+                        active_vc_id = bot.voice_manager.get_active_voice_channel_id(guild_id)
                         live_ctx = await bot.presence.build_live_context_for_llm(
                             guild=message.guild,
                             participant_ids=list(
                                 dict.fromkeys([message.author.id] + mentioned_ids)
                             ),
-                            active_voice_channel_id=bot.voice_manager.get_active_voice_channel_id(
-                                guild_id
-                            ),
+                            active_voice_channel_id=active_vc_id,
                         )
 
                         reply_text = await bot.llm.generate_reply(
@@ -1545,6 +1549,18 @@ async def on_message(message: discord.Message) -> None:
                             reply_text,
                             reply_to_message=(is_mentioned or is_reply_to_bot or called_by_name),
                         )
+
+                        if (
+                            active_vc_id is not None
+                            and guild_id is not None
+                            and addressed_directly
+                            and _TEXT_SPEAK_IN_VOICE_RE.match(
+                                intent_router._strip_vocatives(
+                                    intent_router.normalize_text(cleaned_content)
+                                )
+                            )
+                        ):
+                            await bot.voice_manager.speak(guild_id, reply_text)
 
                         await asyncio.to_thread(
                             database.save_message,

@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import re
 import struct
 import threading
 import time
@@ -29,6 +30,11 @@ VOICE_TRAINING_PROMPTS = [
 ]
 
 PCM_BYTES_PER_SECOND = 48000 * 2 * 2  # 48 kHz * 2 canales * 2 bytes int16 = 192,000 B/s
+
+_VOICE_WAKE_RE = re.compile(
+    r"\b(?:u+l+t+r+[oa]+n*(?:cito|sito|azo|in|zote)?|ultro|ultra|ultran|oltron|eltron)\b",
+    re.IGNORECASE,
+)
 
 UtteranceCallback = Callable[[int, int, int, bytes, float], Awaitable[None]]
 VoiceIntentCallback = Callable[[discord.Guild, discord.Member, discord.abc.Messageable | None, dict[str, Any]], Awaitable[bool]]
@@ -143,6 +149,10 @@ class UltronVoiceClient(discord.VoiceClient):
         self._utterance_callback: UtteranceCallback | None = None
         self._utterance_task: asyncio.Task | None = None
         self._listening = False
+        self._dave_ok = 0
+        self._dave_err = 0
+        self._dave_passthrough = 0
+        self._last_dave_warn_at = 0.0
         super().__init__(client, channel)
 
     def create_connection_state(self) -> VoiceConnectionState:
@@ -235,8 +245,24 @@ class UltronVoiceClient(discord.VoiceClient):
             ):
                 try:
                     payload = dave_session.decrypt(user_id, davey.MediaType.audio, payload)
-                except Exception:
-                    if not dave_session.can_passthrough(user_id):
+                    self._dave_ok += 1
+                except Exception as exc:
+                    can_pass = hasattr(dave_session, "can_passthrough") and dave_session.can_passthrough(user_id)
+                    if can_pass:
+                        self._dave_passthrough += 1
+                    else:
+                        self._dave_err += 1
+                        now_w = time.monotonic()
+                        if now_w - self._last_dave_warn_at >= 30.0:
+                            self._last_dave_warn_at = now_w
+                            logger.warning(
+                                "[Voz DAVE] Error descifrando audio de user=%s (v=%s, ok=%d, err=%d): %s",
+                                user_id,
+                                self._connection.dave_protocol_version,
+                                self._dave_ok,
+                                self._dave_err,
+                                exc,
+                            )
                         return
 
             if not payload or payload == b"\xf8\xff\xfe" or len(payload) <= 3:
@@ -364,6 +390,13 @@ class VoiceManager:
         if vc and vc.is_connected() and vc.channel:
             return int(vc.channel.id)
         return None
+
+    def has_active_voice_connections(self) -> bool:
+        """Indica si Ultron está conectado actualmente a algún canal de voz."""
+        return any(
+            guild.voice_client is not None and guild.voice_client.is_connected()
+            for guild in self.bot.guilds
+        )
 
     def get_pending_training_for_user(self, guild_id: int | None, user_id: int) -> VoiceTrainingSession | None:
         if guild_id is None:
@@ -688,11 +721,27 @@ class VoiceManager:
                 return
 
         transcript, _ = await self.voice_cloning.transcribe_pcm_48k_stereo(pcm_bytes)
-        if not transcript:
-            return
-
         vc = self.get_voice_client(guild_id)
         channel_name = vc.channel.name if (vc and vc.channel) else str(channel_id)
+        dave_v = vc._connection.dave_protocol_version if (vc and vc._connection) else 0
+        if not transcript:
+            logger.info(
+                "[Voz #%s] %s habló (%.2fs, dave_v=%s) -> sin texto reconocible.",
+                channel_name,
+                member.display_name,
+                duration_sec,
+                dave_v,
+            )
+            return
+
+        logger.info(
+            "[Voz #%s] %s (%.2fs, dave_v=%s): %r",
+            channel_name,
+            member.display_name,
+            duration_sec,
+            dave_v,
+            transcript,
+        )
         bound_text = self._bound_text_channels.get(guild_id)
 
         if sess is not None and sess.target_user_id == member.id and sess.state == "awaiting_consent":
@@ -731,8 +780,7 @@ class VoiceManager:
         norm_tr = intent_router.normalize_text(transcript)
         addressed = bool(
             intent_router._LEADING_VOCATIVE_RE.search(transcript)
-            or "ultron" in norm_tr
-            or "ultro" in norm_tr
+            or _VOICE_WAKE_RE.search(norm_tr)
         )
 
         if addressed and self.intent_callback is not None:
@@ -777,6 +825,12 @@ class VoiceManager:
                 voice_mode=True,
             )
             used_voice = await self.speak(guild_id, reply_text)
+            logger.info(
+                "[Voz #%s] Ultron respondió (%s): %s",
+                channel_name,
+                used_voice,
+                reply_text,
+            )
             await asyncio.to_thread(
                 database.save_voice_transcript,
                 guild_id,
