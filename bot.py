@@ -1,0 +1,2818 @@
+import asyncio
+import io
+import logging
+import os
+import random
+import re
+import subprocess
+import sys
+import unicodedata
+from collections import defaultdict
+from datetime import datetime, timedelta
+
+import discord
+from discord.ext import commands, tasks
+from dotenv import load_dotenv
+
+import database
+import intent_router
+from evolution_service import EvolutionService
+from image_gen_service import ImageGenService
+from llm_service import LLMService
+from memory_service import MemoryService
+from presence_service import PresenceService
+from vision_service import VisionService
+from voice_cloning_service import VoiceCloningService
+from voice_service import VoiceManager
+from web_service import WebService
+
+load_dotenv()
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+logger = logging.getLogger("ultron.bot")
+
+_USER_MENTION_PREFIX_RE = re.compile(r"^<@!?(\d+)>\s+(.+)$", re.DOTALL)
+_ULTRON_WAKE_RE = re.compile(
+    r"\b(?:u+l+t+r+o+n+(?:cito|sito|azo|in|zote)?|ultro)\b",
+    re.IGNORECASE,
+)
+_BOT_REF_RE = re.compile(
+    r"\b(?:u+l+t+r+o+n+(?:cito|sito|azo|in|zote)?|ultro|bot)\b",
+    re.IGNORECASE,
+)
+_LEADING_VOCATIVE_RE = re.compile(
+    r"^\s*(?:(?:oye|ey|hey|hola|oe|che|weon|wn|wena)\s+)?(?:[uú]+l+t+r+[oó]+n+(?:cito|sito|azo|[ií]n|zote)?|ultro)\b[\s,:;!\-]*",
+    re.IGNORECASE,
+)
+_LEADING_POLITE_RE = re.compile(
+    r"^(?:(?:por\s+favor|porfa|pls|plis)\s+)?(?:me\s+puedes\s+|puedes\s+|podr[ií]as\s+|quiero\s+que\s+)?",
+    re.IGNORECASE,
+)
+_TRAILING_VOCATIVE_RE = re.compile(
+    r"[\s,!.]*(?:\b(?:por\s+favor|porfa|pls|plis)\b[\s,!.]*)?(?:\b(?:[uú]+l+t+r+[oó]+n+(?:cito|sito|azo|[ií]n|zote)?|ultro)\b[\s,!.]*)?(?:\b(?:por\s+favor|porfa|pls|plis)\b[\s,!.]*)?$",
+    re.IGNORECASE,
+)
+_SILENCE_PHRASE_RE = re.compile(
+    r"\b(?:no\s+hables|no\s+respondas|no\s+contestes|no\s+escribas|deja\s+de\s+hablar|para\s+de\s+hablar|callate|calla|silencio|shh+|solo\s+lee|lee\s+no\s*mas|solo\s+escucha|escucha\s+no\s*mas|quedate\s+callado|muteate|silenciate)\b"
+)
+_UNMUTE_PHRASE_RE = re.compile(
+    r"\b(?:ya\s+puedes\s+hablar|puedes\s+hablar|vuelve\s+a\s+hablar|habla\s+(?:ya|de\s+nuevo|otra\s+vez|no\s*mas)|despierta|desmuteate)\b"
+)
+_NEGATED_SILENCE_RE = re.compile(r"\bno\s+te\s+calles\b")
+_IMAGE_GEN_INTENT_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:genera(?:me)?|gen[eé]rame|crea(?:me)?|cr[eé]ame|haz(?:me)?|saca(?:me)?|s[aá]came|pinta(?:me)?|p[ií]ntame|dise[nñ]a(?:me)?)"
+    r"\s+(?:una?\s+)?(?:imagen|foto|dibujo|ilustraci[oó]n|arte|meme|retrato|logo|fondo|wallpaper)"
+    r"(?:\s+(?:de|sobre|con|donde))?\s+"
+    r"|"
+    r"(?:dib[uú]ja(?:me)?|p[ií]nta(?:me)?|imag[ií]na(?:me)?|il[uú]stra(?:me)?)"
+    r"(?:\s+(?:una?\s+)?(?:imagen|foto|dibujo|ilustraci[oó]n|meme)(?:\s+(?:de|sobre|con|donde))?)?\s+"
+    r")(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_IMAGE_GEN_POLITE_INF_RE = re.compile(
+    r"^\s*(?:"
+    r"(?:generar|generes|crear|crees|hacer|hagas|sacar|saques|pintar|pintes|dise[nñ]ar|dise[nñ]es)"
+    r"\s+(?:una?\s+)?(?:imagen|foto|dibujo|ilustraci[oó]n|arte|meme|retrato|logo|fondo|wallpaper)"
+    r"(?:\s+(?:de|sobre|con|donde))?\s+"
+    r"|"
+    r"(?:dibujar|dibujes|imaginar|imagines|ilustrar|ilustres)"
+    r"(?:\s+(?:una?\s+)?(?:imagen|foto|dibujo|ilustraci[oó]n|meme)(?:\s+(?:de|sobre|con|donde))?)?\s+"
+    r")(.+)$",
+    re.IGNORECASE | re.DOTALL,
+)
+_FILLER_ONLY_RE = re.compile(
+    r"^(?:j+a+j+[ja]*|x+d+|lol|lmao|ok(?:ay)?|si+|sí+|no+|ya+|f+|gg+|wdym|wtf|bro+|bruh|mano+|causa+|[?.!,…\s]+)+$",
+    re.IGNORECASE,
+)
+
+MODE_ALIASES = {
+    "siempre": "always",
+    "always": "always",
+    "todo": "always",
+    "espontaneo": "spontaneous",
+    "espontáneo": "spontaneous",
+    "spontaneous": "spontaneous",
+    "metiche": "spontaneous",
+    "escucha": "listen",
+    "listen": "listen",
+    "pasivo": "listen",
+    "off": "off",
+    "apagado": "off",
+}
+
+MODE_LABELS_ES = {
+    "always": "siempre (responde a todo)",
+    "spontaneous": "espontáneo (elige cuándo meterse)",
+    "listen": "escucha (solo memoriza y responde si lo llaman)",
+    "off": "apagado (solo responde si lo mencionan/responden)",
+}
+
+
+def split_message(text: str, max_len: int = 2000) -> list[str]:
+    """Divide textos largos en fragmentos <= max_len respetando párrafos y líneas."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ["..."]
+    if len(cleaned) <= max_len:
+        return [cleaned]
+
+    chunks: list[str] = []
+    remaining = cleaned
+    while len(remaining) > max_len:
+        window = remaining[:max_len]
+        split_at = -1
+        for sep in ("\n\n", "\n", " "):
+            idx = window.rfind(sep)
+            if idx >= max_len // 3:
+                split_at = idx + len(sep)
+                break
+        if split_at == -1:
+            split_at = max_len
+
+        piece = remaining[:split_at].rstrip()
+        if not piece:
+            piece = remaining[:max_len]
+            split_at = len(piece)
+        chunks.append(piece)
+        remaining = remaining[split_at:].lstrip()
+
+    if remaining:
+        chunks.append(remaining)
+    return chunks
+
+
+def clean_discord_content(
+    message: discord.Message,
+    bot_user: discord.ClientUser | None,
+) -> str:
+    """Limpia menciones del bot y traduce menciones de usuarios/canales/roles a texto legible."""
+    content = message.content or ""
+
+    if bot_user is not None:
+        content = re.sub(rf"<@!?{bot_user.id}>", "", content)
+
+    for user in message.mentions:
+        if bot_user is not None and user.id == bot_user.id:
+            continue
+        content = re.sub(
+            rf"<@!?{user.id}>",
+            f"@{user.display_name}",
+            content,
+        )
+
+    for channel in message.channel_mentions:
+        content = content.replace(f"<#{channel.id}>", f"#{channel.name}")
+
+    for role in message.role_mentions:
+        content = content.replace(f"<@&{role.id}>", f"@{role.name}")
+
+    content = re.sub(r"[ \t]{2,}", " ", content).strip()
+    return content
+
+
+def _is_filler_message(text: str) -> bool:
+    stripped = text.strip()
+    if len(stripped) < 10:
+        return True
+    return bool(_FILLER_ONLY_RE.match(stripped))
+
+
+def _is_within_proactive_hours(hour: int, start_hour: int, end_hour: int) -> bool:
+    if start_hour == end_hour:
+        return True
+    if start_hour < end_hour:
+        return start_hour <= hour < end_hour
+    return hour >= start_hour or hour < end_hour
+
+
+def _normalize_intent_text(text: str) -> str:
+    nfkd = unicodedata.normalize("NFKD", (text or "").lower())
+    without_accents = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    return re.sub(r"\s+", " ", without_accents).strip()
+
+
+def is_silence_request_for_bot(
+    cleaned_content: str,
+    is_mentioned: bool,
+    is_reply_to_bot: bool,
+    has_other_mentions: bool,
+    channel_speaking: bool,
+) -> bool:
+    """Detecta si piden a Ultron que se calle y solo lea el chat."""
+    norm = _normalize_intent_text(cleaned_content)
+    if not norm or _NEGATED_SILENCE_RE.search(norm) or _UNMUTE_PHRASE_RE.search(norm):
+        return False
+    if not _SILENCE_PHRASE_RE.search(norm):
+        return False
+
+    refs_bot = bool(_BOT_REF_RE.search(norm))
+    if is_mentioned or is_reply_to_bot or refs_bot:
+        return True
+    if channel_speaking and not has_other_mentions and len(norm) <= 65:
+        return True
+    return False
+
+
+def is_unmute_request_for_bot(
+    cleaned_content: str,
+    is_mentioned: bool,
+    is_reply_to_bot: bool,
+) -> bool:
+    """Detecta si le piden explícitamente a Ultron que vuelva a hablar."""
+    norm = _normalize_intent_text(cleaned_content)
+    if not norm or not _UNMUTE_PHRASE_RE.search(norm):
+        return False
+    return is_mentioned or is_reply_to_bot or bool(_BOT_REF_RE.search(norm))
+
+
+def has_ultron_wake_word(text: str) -> bool:
+    """Detecta si mencionan a Ultron por su nombre o variaciones coloquiales sin @."""
+    norm = _normalize_intent_text(text)
+    if not norm:
+        return False
+    return bool(_ULTRON_WAKE_RE.search(norm))
+
+
+def _strip_ultron_vocatives(text: str) -> tuple[str, bool]:
+    """Quita vocativos iniciales/finales a Ultron y devuelve (texto_limpio, uso_cortesia)."""
+    cleaned = (text or "").strip()
+    cleaned = _LEADING_VOCATIVE_RE.sub("", cleaned, count=1).strip()
+    before_polite = cleaned
+    cleaned = _LEADING_POLITE_RE.sub("", cleaned, count=1).strip()
+    had_polite = cleaned != before_polite
+    cleaned = _TRAILING_VOCATIVE_RE.sub("", cleaned).strip()
+    return cleaned, had_polite
+
+
+def extract_image_gen_prompt(cleaned_content: str) -> str | None:
+    """Detecta peticiones en lenguaje natural para generar una imagen sin ! ni @."""
+    stripped, had_polite = _strip_ultron_vocatives(cleaned_content)
+    if not stripped:
+        return None
+    match = _IMAGE_GEN_INTENT_RE.match(stripped)
+    if not match and had_polite:
+        match = _IMAGE_GEN_POLITE_INF_RE.match(stripped)
+    if not match:
+        return None
+    prompt = match.group(1).strip().rstrip("?.!")
+    return prompt if len(prompt) >= 3 else None
+
+
+async def send_chunked_reply(
+    message: discord.Message,
+    text: str,
+    reply_to_message: bool,
+) -> discord.Message | None:
+    """Envía respuestas divididas en fragmentos y devuelve el primer mensaje enviado."""
+    chunks = split_message(text)
+    first_sent: discord.Message | None = None
+    for idx, chunk in enumerate(chunks):
+        if idx == 0 and reply_to_message:
+            sent = await message.reply(chunk, mention_author=False)
+        else:
+            sent = await message.channel.send(chunk)
+        if first_sent is None:
+            first_sent = sent
+    return first_sent
+
+
+async def send_chunked_channel(
+    channel: discord.abc.Messageable,
+    text: str,
+) -> discord.Message | None:
+    """Envía un texto dividido en fragmentos a un canal y devuelve el primer mensaje."""
+    first_sent: discord.Message | None = None
+    for chunk in split_message(text):
+        sent = await channel.send(chunk)
+        if first_sent is None:
+            first_sent = sent
+    return first_sent
+
+
+async def send_chunked_ctx(ctx: commands.Context, text: str) -> None:
+    """Envía salidas de comandos divididas si superan los 2000 caracteres."""
+    for chunk in split_message(text):
+        await ctx.send(chunk)
+
+
+class UltronBot(commands.Bot):
+    """Bot principal de Discord conectado a Ollama (chat + embeddings) y PostgreSQL."""
+
+    def __init__(self) -> None:
+        intents = discord.Intents.default()
+        intents.message_content = True
+        intents.members = True
+        intents.voice_states = True
+        intents.presences = (
+            os.getenv("ENABLE_PRESENCE_INTENT", "true").strip().lower()
+            in ("1", "true", "yes", "on")
+        )
+        super().__init__(command_prefix="!", intents=intents)
+
+        self.memory = MemoryService()
+        self.llm = LLMService(memory_service=self.memory)
+        self.vision = VisionService()
+        self.image_gen = ImageGenService()
+        self.web = WebService()
+        self.evolution = EvolutionService(client=self.llm.client, model=self.llm.model)
+        self.presence = PresenceService()
+        self.voice_cloning = VoiceCloningService()
+        self.voice_manager = VoiceManager(
+            bot=self,
+            voice_cloning=self.voice_cloning,
+            presence=self.presence,
+            llm=self.llm,
+        )
+        self.channel_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+        self.background_tasks: set[asyncio.Task] = set()
+
+    async def setup_hook(self) -> None:
+        await asyncio.to_thread(database.init_pool)
+        if not self.proactive_loop.is_running():
+            self.proactive_loop.start()
+        if not self.evolution_loop.is_running():
+            self.evolution_loop.start()
+        if not self.voice_cleanup_loop.is_running():
+            self.voice_cleanup_loop.start()
+        logger.info(
+            "Pool PostgreSQL listo. Chat: %s | Embeddings: %s | Visión: %s | Imagen: %s | Presencia: %s | Voz STT: %s",
+            self.llm.model,
+            self.memory.embed_model,
+            self.vision.model,
+            self.image_gen.model_id,
+            "ON" if self.intents.presences else "OFF",
+            self.voice_cloning.whisper_model_name,
+        )
+
+    async def close(self) -> None:
+        if self.proactive_loop.is_running():
+            self.proactive_loop.cancel()
+        if self.evolution_loop.is_running():
+            self.evolution_loop.cancel()
+        if self.voice_cleanup_loop.is_running():
+            self.voice_cleanup_loop.cancel()
+
+        for task in list(self.background_tasks):
+            if not task.done():
+                task.cancel()
+        if self.background_tasks:
+            await asyncio.gather(*self.background_tasks, return_exceptions=True)
+
+        await self.voice_manager.close_all()
+        await self.voice_cloning.unload_xtts()
+        await self.evolution.close()
+        await self.llm.close()
+        await self.memory.close()
+        await asyncio.to_thread(database.close_pool)
+        await super().close()
+
+    def _track_task(self, coro) -> asyncio.Task:
+        task = asyncio.create_task(coro)
+        self.background_tasks.add(task)
+        task.add_done_callback(self.background_tasks.discard)
+        return task
+
+    def schedule_fact_extraction(
+        self,
+        discord_user_id: int,
+        display_name: str,
+        message_content: str,
+    ) -> None:
+        self._track_task(
+            self.llm.extract_and_save_facts(
+                discord_user_id=discord_user_id,
+                display_name=display_name,
+                message_content=message_content,
+            )
+        )
+
+    def schedule_incremental_consolidation(
+        self,
+        guild_id: int | None,
+        channel_id: int,
+        channel_name: str,
+    ) -> None:
+        if (
+            self.memory.is_channel_busy(channel_id)
+            or self.memory.is_background_consolidation_busy()
+        ):
+            return
+
+        async def _runner() -> None:
+            if (
+                self.memory.is_channel_busy(channel_id)
+                or self.memory.is_background_consolidation_busy()
+            ):
+                return
+            async with self.memory._bg_consolidation_lock:
+                if self.memory.is_channel_busy(channel_id):
+                    return
+                pending_count = await asyncio.to_thread(
+                    database.get_unconsolidated_message_count, channel_id
+                )
+                if pending_count >= 40:
+                    logger.info(
+                        "Consolidación incremental automática en #%s (%d mensajes pendientes, máx 3 bloques)...",
+                        channel_name,
+                        pending_count,
+                    )
+                    await self.memory.consolidate_unprocessed_messages(
+                        guild_id=guild_id,
+                        channel_id=channel_id,
+                        channel_name=channel_name,
+                        min_messages=30,
+                        max_blocks=3,
+                        yield_to_global_ingestion=True,
+                    )
+
+        self._track_task(_runner())
+
+    def schedule_evolution_check(
+        self,
+        guild_id: int | None,
+        channel_id: int,
+    ) -> None:
+        async def _runner() -> None:
+            if self.memory.is_global_ingestion_busy():
+                return
+            try:
+                res = await self.evolution.reflect_and_evolve(
+                    guild_id=guild_id,
+                    channel_id=channel_id,
+                    force=False,
+                )
+                if res.get("evolved"):
+                    logger.info(
+                        "Evolución automática completada -> v%s (prompt_updated=%s, mood=%s)",
+                        res.get("version"),
+                        res.get("prompt_updated"),
+                        res.get("mood"),
+                    )
+                    await self.evolution.refresh_user_profiles(max_users=4)
+            except Exception as exc:
+                logger.warning("Error en evolución automática: %s", exc)
+
+        self._track_task(_runner())
+
+    async def _is_reply_to_me(self, message: discord.Message) -> bool:
+        if self.user is None or message.reference is None:
+            return False
+
+        resolved = message.reference.resolved
+        if isinstance(resolved, discord.Message):
+            return resolved.author.id == self.user.id
+
+        if message.reference.message_id is None:
+            return False
+
+        try:
+            ref_msg = await message.channel.fetch_message(message.reference.message_id)
+            return ref_msg.author.id == self.user.id
+        except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return False
+
+    @tasks.loop(minutes=5)
+    async def proactive_loop(self) -> None:
+        if self.user is None:
+            return
+
+        start_h, end_h = await asyncio.to_thread(database.get_proactive_hours)
+        now = datetime.now()
+        if not _is_within_proactive_hours(now.hour, start_h, end_h):
+            return
+
+        proactive_channels = await asyncio.to_thread(database.get_proactive_channels)
+        for cfg in proactive_channels:
+            ch_id = int(cfg["channel_id"])
+            if self.channel_locks[ch_id].locked() or self.memory.is_channel_busy(ch_id):
+                continue
+
+            silence_mins = int(cfg.get("proactive_silence_minutes") or 60)
+            silence_delta = timedelta(minutes=silence_mins)
+
+            last_proactive_at = cfg.get("last_proactive_at")
+            if isinstance(last_proactive_at, datetime) and (now - last_proactive_at) < silence_delta:
+                continue
+
+            last_db_msg = await asyncio.to_thread(database.get_last_message_in_channel, ch_id)
+            if not last_db_msg or last_db_msg.get("role") == "assistant":
+                continue
+
+            last_msg_dt = last_db_msg.get("created_at")
+            if isinstance(last_msg_dt, datetime) and (now - last_msg_dt) < silence_delta:
+                continue
+
+            channel = self.get_channel(ch_id)
+            if channel is None:
+                try:
+                    channel = await self.fetch_channel(ch_id)
+                except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+                    continue
+
+            if not isinstance(channel, discord.TextChannel):
+                continue
+
+            try:
+                live_last: discord.Message | None = None
+                async for item in channel.history(limit=1):
+                    live_last = item
+                if live_last is None or live_last.author.id == self.user.id:
+                    continue
+                live_dt = live_last.created_at.astimezone().replace(tzinfo=None)
+                if (datetime.now() - live_dt) < silence_delta:
+                    continue
+            except (discord.Forbidden, discord.HTTPException):
+                continue
+
+            guild_id = channel.guild.id if channel.guild else None
+            try:
+                async with self.channel_locks[ch_id]:
+                    async with channel.typing():
+                        text = await self.llm.generate_proactive_message(
+                            channel_id=ch_id,
+                            guild_id=guild_id,
+                            channel_name=channel.name,
+                            bot_user_id=self.user.id,
+                        )
+                        sent_msg = await send_chunked_channel(channel, text)
+                        await asyncio.to_thread(
+                            database.save_message,
+                            guild_id,
+                            ch_id,
+                            self.user.id,
+                            self.user.display_name,
+                            "assistant",
+                            text,
+                            sent_msg.id if sent_msg else None,
+                        )
+                        await asyncio.to_thread(
+                            database.touch_channel_bot_activity, ch_id, True
+                        )
+                        logger.info("Mensaje proactivo enviado en #%s (%s)", channel.name, ch_id)
+            except Exception:
+                logger.exception("Error enviando mensaje proactivo en canal %s", ch_id)
+
+    @proactive_loop.before_loop
+    async def before_proactive_loop(self) -> None:
+        await self.wait_until_ready()
+
+    @tasks.loop(minutes=25)
+    async def evolution_loop(self) -> None:
+        if self.memory.is_global_ingestion_busy():
+            return
+        try:
+            res = await self.evolution.reflect_and_evolve(force=False)
+            if res.get("evolved"):
+                logger.info(
+                    "Evolución periódica completada -> v%s (mood=%s)",
+                    res.get("version"),
+                    res.get("mood"),
+                )
+            await self.evolution.refresh_user_profiles(max_users=4)
+        except Exception as exc:
+            logger.warning("Error en evolution_loop: %s", exc)
+
+    @evolution_loop.before_loop
+    async def before_evolution_loop(self) -> None:
+        await self.wait_until_ready()
+
+    @tasks.loop(minutes=2)
+    async def voice_cleanup_loop(self) -> None:
+        await self.voice_cloning.unload_xtts_if_idle()
+
+    @voice_cleanup_loop.before_loop
+    async def before_voice_cleanup_loop(self) -> None:
+        await self.wait_until_ready()
+
+
+bot = UltronBot()
+
+
+def _resolve_member_in_guild(
+    guild: discord.Guild | None,
+    query_name: str | None,
+    mentions: list[discord.Member | discord.User] | None = None,
+) -> discord.Member | None:
+    if guild is None:
+        return None
+    for m in mentions or []:
+        if not getattr(m, "bot", False) and (bot.user is None or m.id != bot.user.id):
+            member = guild.get_member(m.id)
+            if member is not None:
+                return member
+
+    target = intent_router.normalize_text(query_name or "").lstrip("@")
+    if not target:
+        return None
+
+    humans = [m for m in guild.members if not m.bot]
+    for m in humans:
+        if target in (
+            intent_router.normalize_text(m.display_name),
+            intent_router.normalize_text(m.name),
+        ):
+            return m
+    for m in humans:
+        dn = intent_router.normalize_text(m.display_name)
+        un = intent_router.normalize_text(m.name)
+        if target in dn or target in un:
+            return m
+    return None
+
+
+def _resolve_voice_channel_for_request(
+    guild: discord.Guild | None,
+    author: discord.Member | discord.User | None,
+    channel_query: str | None = None,
+) -> discord.VoiceChannel | discord.StageChannel | None:
+    if guild is None:
+        return None
+    all_vcs: list[discord.VoiceChannel | discord.StageChannel] = list(
+        getattr(guild, "voice_channels", []) or []
+    ) + list(getattr(guild, "stage_channels", []) or [])
+    if not all_vcs:
+        return None
+
+    if channel_query:
+        q_norm = intent_router.normalize_text(channel_query)
+        for vc in all_vcs:
+            if intent_router.normalize_text(vc.name) == q_norm:
+                return vc
+        for vc in all_vcs:
+            if q_norm in intent_router.normalize_text(vc.name):
+                return vc
+
+    if isinstance(author, discord.Member) and author.voice and author.voice.channel:
+        return author.voice.channel
+
+    for vc in all_vcs:
+        if any(not m.bot for m in vc.members):
+            return vc
+    return all_vcs[0]
+
+
+async def _run_learn_channel_core(
+    target_channel: discord.abc.Messageable,
+    reply_channel: discord.abc.Messageable,
+    limite: int | None = None,
+) -> None:
+    status_msg = await reply_channel.send(
+        f"Iniciando lectura incremental de <#{target_channel.id}>... "
+        "(Solo reviso mensajes nuevos; nunca borro lo guardado. Puedes decir `ultron deten el aprendizaje`)."
+    )
+
+    async def report_progress(text: str) -> None:
+        try:
+            await status_msg.edit(content=text[:1950])
+        except discord.HTTPException:
+            pass
+
+    try:
+        res = await bot.memory.ingest_discord_channel(
+            target_channel,
+            limit=limite,
+            progress_callback=report_progress,
+        )
+        if res.get("up_to_date"):
+            await status_msg.edit(
+                content=f"<#{target_channel.id}> ya está al día (no había mensajes nuevos ni pendientes)."
+            )
+            return
+        if res.get("cancelled"):
+            prefix = "Aprendizaje detenido limpiamente en"
+        elif res.get("resumed"):
+            prefix = "Reanudado desde el último punto y completado en"
+        else:
+            prefix = "Listo, ya absorbí y ordené"
+        summary_msg = (
+            f"{prefix} <#{target_channel.id}>:\n"
+            f"- Mensajes nuevos revisados en Discord: `{res['messages_fetched']}` (`{res['messages_inserted']}` nuevos en BD)\n"
+            f"- Episodios creados: `{res['episodes_created']}`\n"
+            f"- Datos de usuarios guardados: `{res['facts_added']}`\n"
+            f"- Lore / chistes internos guardados: `{res['lore_added']}`"
+        )
+        await status_msg.edit(content=summary_msg[:1950])
+    except RuntimeError as exc:
+        await status_msg.edit(content=str(exc))
+    except discord.Forbidden:
+        await status_msg.edit(
+            content="No tengo permiso para leer el historial de este canal (`Read Message History`)."
+        )
+    except Exception:
+        logger.exception("Fallo en aprendizaje de canal %s", target_channel.id)
+        await status_msg.edit(
+            content="Ocurrió un error leyendo o consolidando el historial de este canal."
+        )
+
+
+async def _run_learn_server_core(
+    guild: discord.Guild,
+    reply_channel: discord.abc.Messageable,
+    limite_por_canal: int | None = None,
+) -> None:
+    me = guild.me
+    channels = [
+        ch
+        for ch in guild.text_channels
+        if me is None
+        or (
+            ch.permissions_for(me).view_channel
+            and ch.permissions_for(me).read_message_history
+        )
+    ]
+    if not channels:
+        await reply_channel.send("No encontré canales de texto con permiso para leer historial.")
+        return
+
+    bot.memory.clear_cancel()
+    status_msg = await reply_channel.send(
+        f"Voy a leer y consolidar de forma incremental **{len(channels)}** canales de **{guild.name}**..."
+    )
+
+    total_fetched = 0
+    total_inserted = 0
+    total_episodes = 0
+    total_facts = 0
+    total_lore = 0
+    up_to_date_channels = 0
+    failed_channels: list[str] = []
+
+    for idx, ch in enumerate(channels, start=1):
+        if bot.memory.is_cancel_requested():
+            break
+        try:
+            await status_msg.edit(
+                content=f"Revisando/retomando canal {idx}/{len(channels)}: <#{ch.id}>..."
+            )
+        except discord.HTTPException:
+            pass
+        try:
+            res = await bot.memory.ingest_discord_channel(
+                ch, limit=limite_por_canal, progress_callback=None, reset_cancel=False
+            )
+            if res.get("up_to_date"):
+                up_to_date_channels += 1
+            total_fetched += res["messages_fetched"]
+            total_inserted += res["messages_inserted"]
+            total_episodes += res["episodes_created"]
+            total_facts += res["facts_added"]
+            total_lore += res["lore_added"]
+            if res.get("cancelled"):
+                break
+        except Exception as exc:
+            logger.warning("Error ingiriendo canal #%s: %s", ch.name, exc)
+            failed_channels.append(f"#{ch.name}")
+
+    header = (
+        f"Aprendizaje de **{guild.name}** detenido limpiamente (progreso guardado)"
+        if bot.memory.is_cancel_requested()
+        else f"Aprendizaje incremental de **{guild.name}** completado ({len(channels)} canales)"
+    )
+    final_lines = [
+        f"{header}:",
+        f"- Canales ya al día (omitidos al instante): `{up_to_date_channels}`",
+        f"- Mensajes nuevos revisados: `{total_fetched}` (`{total_inserted}` nuevos en BD)",
+        f"- Episodios creados: `{total_episodes}`",
+        f"- Datos personales (`user_facts`): `{total_facts}`",
+        f"- Lore del servidor (`server_lore`): `{total_lore}`",
+    ]
+    if failed_channels:
+        final_lines.append(f"- Con error/omitidos: {', '.join(failed_channels)}")
+    await send_chunked_channel(reply_channel, "\n".join(final_lines))
+
+
+async def _apply_listen_server(guild: discord.Guild, enable_listen: bool) -> int:
+    me = guild.me
+    channels = [
+        ch
+        for ch in guild.text_channels
+        if me is None
+        or (
+            ch.permissions_for(me).view_channel
+            and ch.permissions_for(me).read_message_history
+        )
+    ]
+    changed = 0
+    for ch in channels:
+        cfg = await asyncio.to_thread(database.get_channel_settings, ch.id)
+        if enable_listen:
+            if not cfg or not cfg.get("enabled") or cfg.get("mode") == "off":
+                await asyncio.to_thread(database.set_channel_mode, ch.id, "listen", True)
+                changed += 1
+        else:
+            if cfg and cfg.get("mode") == "listen":
+                await asyncio.to_thread(database.set_channel_mode, ch.id, "off", False)
+                changed += 1
+    return changed
+
+
+async def _build_resumen_text(channel_id: int) -> str:
+    profile = await asyncio.to_thread(database.get_channel_profile, channel_id)
+    episodes = await asyncio.to_thread(database.get_channel_episodes, channel_id, 5, True)
+    if not profile:
+        return (
+            f"Todavía no hay perfil consolidado para <#{channel_id}>. "
+            "Dime `ultron aprende este canal` para que lea y ordene el historial."
+        )
+    lines = [
+        f"**Resumen panorámico de <#{channel_id}>** (`{profile['total_messages_analyzed']}` msgs analizados):",
+        profile["overall_summary"],
+        "",
+        f"**Temas principales:** {profile.get('main_topics') or 'N/A'}",
+        f"**Chistes/dinámicas frecuentes:** {profile.get('running_jokes') or 'N/A'}",
+    ]
+    if episodes:
+        lines.append("\n**Últimos episodios ordenados:**")
+        for ep in episodes:
+            dt = ep.get("end_time") or ep.get("start_time")
+            dt_str = dt.strftime("%Y-%m-%d") if isinstance(dt, datetime) else "sin fecha"
+            lines.append(f"- `[{dt_str}]` **{ep['topic']}**: {ep['summary']}")
+    return "\n".join(lines)
+
+
+async def _build_estado_text(channel_id: int, guild_id: int | None) -> str:
+    cfg = await asyncio.to_thread(database.get_channel_settings, channel_id)
+    stats = await asyncio.to_thread(database.get_channel_stats, channel_id, guild_id)
+    profile = await asyncio.to_thread(database.get_channel_profile, channel_id)
+    start_h, end_h = await asyncio.to_thread(database.get_proactive_hours)
+    active_voice_uid = await asyncio.to_thread(database.get_active_voice_profile_user_id)
+    voice_mode = await asyncio.to_thread(database.get_voice_reply_mode)
+    active_prof = (
+        await asyncio.to_thread(database.get_voice_profile, active_voice_uid)
+        if active_voice_uid
+        else None
+    )
+    voice_label = active_prof["display_name"] if active_prof else f"Ultron normal ({bot.voice_cloning.default_voice})"
+
+    if cfg:
+        mode_lbl = MODE_LABELS_ES.get(cfg["mode"], cfg["mode"])
+        pct = int(round(float(cfg["spontaneous_chance"]) * 100))
+        proact = "ON" if cfg["proactive_enabled"] else "OFF"
+        cfg_block = (
+            f"- Canal activo: `{cfg['enabled']}` | Modo: **{mode_lbl}**\n"
+            f"- Espontáneo: `{pct}%` | mín `{cfg['min_messages_between']}` msgs | cooldown `{cfg['min_seconds_between']}s`\n"
+            f"- Proactivo: **{proact}** (silencio `{cfg['proactive_silence_minutes']} min`, horario `{start_h:02d}:00–{end_h:02d}:00`)"
+        )
+    else:
+        cfg_block = (
+            f"- Canal no registrado en `active_channels` (solo menciones/replies)\n"
+            f"- Horario proactivo global: `{start_h:02d}:00–{end_h:02d}:00`"
+        )
+
+    profile_status = (
+        f"Sí (analizados `{profile['total_messages_analyzed']}` msgs)"
+        if profile
+        else "No consolidado todavía (di `ultron aprende este canal`)"
+    )
+    return (
+        f"**Estado de Ultron en <#{channel_id}>**\n"
+        f"{cfg_block}\n\n"
+        f"**Memoria y Voz en PostgreSQL:**\n"
+        f"- Mensajes guardados aquí: `{stats['channel_messages']}` (pendientes: `{stats['unconsolidated_messages']}`)\n"
+        f"- Episodios (`memory_episodes`): `{stats['channel_episodes']}` | Perfil: {profile_status}\n"
+        f"- Datos (`user_facts`): `{stats['total_user_facts']}` | Lore (`server_lore`): `{stats['guild_lore_count']}`\n"
+        f"- Ejemplos (`training_examples`): `{stats['training_examples_count']}` | Perfiles: `{stats['user_profiles_count']}`\n"
+        f"- Personalidad v`{stats['personality_version']}` (ánimo: _{stats['current_mood']}_, pensamientos: `{stats['thoughts_count']}`)\n"
+        f"- Voz activa: **{voice_label}** | Modo llamada: `{voice_mode}` | Presence Intent: `{'ON' if bot.intents.presences else 'OFF'}`"
+    )
+
+
+async def _build_evolucion_text() -> str:
+    evo = await asyncio.to_thread(database.get_evolution_settings)
+    thoughts = await asyncio.to_thread(database.get_recent_thoughts, 4)
+    history = await asyncio.to_thread(database.get_personality_history, 3)
+
+    lines = [
+        f"**Mente y Evolución de Ultron (v{evo['version']})**",
+        f"- Auto-evolución: `{'ON' if evo['enabled'] else 'OFF'}` (cada `{evo['interval']}` mensajes humanos)",
+        f"- Estado de ánimo actual: **{evo['mood']}**",
+        f"- Jerga absorbida del server: `{evo['slang'] or 'ninguna todavía'}`",
+    ]
+    if thoughts:
+        lines.append("\n**Últimos pensamientos propios:**")
+        for t in thoughts:
+            dt = t.get("created_at")
+            dt_str = dt.strftime("%Y-%m-%d %H:%M") if isinstance(dt, datetime) else ""
+            lines.append(f"- `[{dt_str}]` {t['content']}")
+    if history:
+        lines.append("\n**Cambios recientes en `bot_config`:**")
+        for h in history:
+            lines.append(f"- **v{h['version']}** _({h['source']})_: {h['reflection']}")
+    return "\n".join(lines)
+
+
+async def handle_natural_intent(
+    intent_data: dict[str, Any],
+    *,
+    guild: discord.Guild | None,
+    text_channel: discord.abc.Messageable | None,
+    author: discord.Member | discord.User,
+    mentions: list[discord.Member | discord.User] | None = None,
+    from_voice: bool = False,
+) -> bool:
+    """Ejecuta intenciones naturales (voz, clonación, juegos/estados, memoria y admin) sin `!`."""
+    kind = intent_data.get("intent")
+    mentions = mentions or []
+
+    async def _reply(text: str, *, speak_in_voice: bool = False) -> None:
+        if text_channel is not None:
+            await send_chunked_channel(text_channel, text)
+        if (from_voice or speak_in_voice) and guild is not None:
+            if bot.voice_manager.get_active_voice_channel_id(guild.id) is not None:
+                await bot.voice_manager.speak(guild.id, text)
+
+    if kind == "voice_join":
+        if guild is None:
+            await _reply("Solo puedo entrar a canales de voz dentro de un servidor.")
+            return True
+        vc_target = _resolve_voice_channel_for_request(
+            guild, author, intent_data.get("channel_query")
+        )
+        if vc_target is None:
+            await _reply("No encontré ningún canal de voz disponible en este servidor.")
+            return True
+        try:
+            await bot.voice_manager.join_channel(vc_target, bound_text_channel=text_channel)
+            msg = f"Ya me conecté al canal de voz **{vc_target.name}**. Te escucho y estoy pendiente de quién habla, quién está callado y quién transmite."
+            await _reply(msg, speak_in_voice=True)
+        except Exception as exc:
+            logger.exception("Error conectando a voz %s", vc_target.id)
+            await _reply(f"No pude conectarme a **{vc_target.name}**: {exc}")
+        return True
+
+    if kind == "voice_leave":
+        if guild is None:
+            return True
+        if bot.voice_manager.get_active_voice_channel_id(guild.id) is not None:
+            await bot.voice_manager.speak(guild.id, "Listo, nos vemos luego.")
+        left = await bot.voice_manager.leave_guild(guild.id)
+        msg = "Me salí del canal de voz." if left else "No estaba conectado en ningún canal de voz."
+        if text_channel is not None:
+            await send_chunked_channel(text_channel, msg)
+        return True
+
+    if kind == "voice_status":
+        report = await bot.presence.build_voice_status_report(guild)
+        await _reply(report, speak_in_voice=from_voice)
+        return True
+
+    if kind == "voice_mode":
+        mode_val = await asyncio.to_thread(
+            database.set_voice_reply_mode, str(intent_data.get("mode") or "wake")
+        )
+        labels = {
+            "wake": "cuando me llamen (`Ultron ...`) o si solo hay una persona en llamada",
+            "always": "a todo lo que digan en llamada",
+            "listen": "solo escuchar y transcribir en BD sin hablar",
+        }
+        await _reply(f"Modo en llamada cambiado a **{mode_val}**: ahora voy a responder {labels[mode_val]}.", speak_in_voice=from_voice)
+        return True
+
+    if kind == "voice_train_start":
+        if guild is None:
+            await _reply("El entrenamiento de voz funciona dentro de un servidor con canal de voz.")
+            return True
+        target_member: discord.Member | None = None
+        if intent_data.get("target_self"):
+            target_member = guild.get_member(author.id)
+        else:
+            t_query = intent_data.get("target_query")
+            target_member = _resolve_member_in_guild(guild, t_query, mentions)
+            if target_member is None and not t_query and not mentions:
+                await _reply(
+                    "Claro, ¿quieres que entrene **tu** voz (dime `ultron entrena mi voz`) "
+                    "o la de alguien más (dime `ultron entrena la voz de @persona`)?",
+                    speak_in_voice=from_voice,
+                )
+                return True
+        if target_member is None:
+            await _reply(
+                f"No encontré a `{intent_data.get('target_query') or 'esa persona'}` en el servidor. Menciónala o escribe su apodo exacto.",
+                speak_in_voice=from_voice,
+            )
+            return True
+        vc_target = _resolve_voice_channel_for_request(guild, target_member, None)
+        msg = await bot.voice_manager.request_voice_training(
+            guild=guild,
+            voice_channel=vc_target,
+            text_channel=text_channel,
+            requester=guild.get_member(author.id) or author,  # type: ignore[arg-type]
+            target_member=target_member,
+        )
+        if text_channel is not None and msg:
+            await send_chunked_channel(text_channel, msg)
+        return True
+
+    if kind == "voice_train_confirm":
+        if guild is None:
+            return False
+        member = guild.get_member(author.id)
+        if member is None:
+            return False
+        msg = await bot.voice_manager.confirm_voice_training(guild, member)
+        if text_channel is not None:
+            await send_chunked_channel(text_channel, msg)
+        return True
+
+    if kind == "voice_train_cancel":
+        if guild is None:
+            return True
+        msg = await bot.voice_manager.cancel_voice_training(guild.id, notify=True)
+        if text_channel is not None:
+            await send_chunked_channel(text_channel, msg)
+        return True
+
+    if kind == "voice_use_profile":
+        guild_id = guild.id if guild else None
+        prof = None
+        if intent_data.get("target_self"):
+            prof = await asyncio.to_thread(database.get_voice_profile, author.id)
+        else:
+            target_member = _resolve_member_in_guild(
+                guild, intent_data.get("target_query"), mentions
+            )
+            if target_member is not None:
+                prof = await asyncio.to_thread(database.get_voice_profile, target_member.id)
+            elif intent_data.get("target_query"):
+                prof = await asyncio.to_thread(
+                    database.get_voice_profile_by_name, guild_id, intent_data["target_query"]
+                )
+        if not prof:
+            name_lbl = intent_data.get("target_query") or author.display_name
+            await _reply(
+                f"Todavía no tengo entrenada la voz de **{name_lbl}**. "
+                f"Para estudiarla en llamada, di `ultron entrena mi voz` o `ultron entrena la voz de @{name_lbl}`.",
+                speak_in_voice=from_voice,
+            )
+            return True
+        await asyncio.to_thread(
+            database.set_active_voice_profile_user_id, int(prof["discord_user_id"])
+        )
+        await _reply(
+            f"Listo, desde ahora voy a hablar imitando la voz de **{prof['display_name']}**.",
+            speak_in_voice=True,
+        )
+        return True
+
+    if kind == "voice_use_default":
+        await asyncio.to_thread(database.set_active_voice_profile_user_id, None)
+        await _reply(
+            f"Listo, volví a mi voz original ({bot.voice_cloning.default_voice}).",
+            speak_in_voice=True,
+        )
+        return True
+
+    if kind == "voice_list":
+        guild_id = guild.id if guild else None
+        profiles = await asyncio.to_thread(database.list_voice_profiles, guild_id)
+        active_uid = await asyncio.to_thread(database.get_active_voice_profile_user_id)
+        if not profiles:
+            await _reply(
+                "Todavía no he entrenado ninguna voz del servidor. Entra a llamada y dime `ultron entrena mi voz`.",
+                speak_in_voice=from_voice,
+            )
+            return True
+        lines = ["**Voces clonadas aprendidas:**"]
+        for p in profiles:
+            active_tag = " *(ACTIVA)*" if active_uid == int(p["discord_user_id"]) else ""
+            lines.append(
+                f"- **{p['display_name']}** (`{len(p['sample_paths'])}` muestras, {p['total_audio_seconds']:.1f} s){active_tag}"
+            )
+        await _reply("\n".join(lines), speak_in_voice=from_voice)
+        return True
+
+    if kind == "voice_delete_self":
+        deleted = await asyncio.to_thread(database.delete_voice_profile, author.id)
+        bot.voice_cloning.delete_user_voice_files(author.id)
+        if not deleted:
+            await _reply("No tenía ningún perfil de voz guardado con tu usuario.")
+        else:
+            await _reply(f"Listo **{author.display_name}**, borré todas tus muestras y tu perfil de voz de la base de datos.")
+        return True
+
+    if kind == "activity_status":
+        if guild is not None and not bot.intents.presences:
+            await _reply(
+                "Tengo el código listo para leer juegos y estados, pero falta activar **Presence Intent** en Discord Developer Portal (`Bot -> Privileged Gateway Intents`). Mientras no esté activo, Discord no me envía lo que juegan.",
+                speak_in_voice=from_voice,
+            )
+            return True
+        target_member = _resolve_member_in_guild(
+            guild, intent_data.get("target_query"), mentions
+        )
+        report = await bot.presence.build_activity_report(guild, target_member=target_member)
+        await _reply(report, speak_in_voice=from_voice)
+        return True
+
+    if kind == "learn_channel":
+        if text_channel is None:
+            return True
+        await _run_learn_channel_core(text_channel, text_channel)
+        return True
+
+    if kind == "learn_server":
+        if guild is None or text_channel is None:
+            return True
+        await _run_learn_server_core(guild, text_channel)
+        return True
+
+    if kind == "stop_learning":
+        if not bot.memory.is_global_ingestion_busy():
+            await _reply("No hay ningún aprendizaje histórico corriendo ahora mismo.")
+            return True
+        bot.memory.request_cancel()
+        await _reply("Deteniendo el aprendizaje apenas termine el bloque actual (todo lo ya procesado queda guardado en PostgreSQL).")
+        return True
+
+    if kind == "listen_server_on":
+        if guild is None:
+            return True
+        changed = await _apply_listen_server(guild, True)
+        await _reply(f"Modo **escucha** activado en `{changed}` canales adicionales de **{guild.name}** (sin tocar los que ya hablaban).")
+        return True
+
+    if kind == "listen_server_off":
+        if guild is None:
+            return True
+        changed = await _apply_listen_server(guild, False)
+        await _reply(f"Modo **escucha** apagado en `{changed}` canales.")
+        return True
+
+    if kind == "autonomous_on":
+        if text_channel is None or not hasattr(text_channel, "id"):
+            return True
+        cfg = await asyncio.to_thread(database.set_autonomous_mode, text_channel.id, True)
+        pct = int(round(float(cfg["spontaneous_chance"]) * 100))
+        await _reply(
+            f"Modo **autónomo ACTIVADO** en <#{text_channel.id}> (`{pct}%` espontáneo y proactivo tras `{cfg['proactive_silence_minutes']} min`)."
+        )
+        return True
+
+    if kind == "remember_fact":
+        target_member = _resolve_member_in_guild(guild, None, mentions)
+        target_user = target_member or author
+        fact = str(intent_data.get("fact") or "").strip()
+        await asyncio.to_thread(
+            database.upsert_user, target_user.id, target_user.name, target_user.display_name
+        )
+        fact_id = await asyncio.to_thread(database.add_user_fact, target_user.id, fact, "manual")
+        if fact_id is None:
+            await _reply(f"Ya tenía guardado algo prácticamente igual sobre **{target_user.display_name}**.")
+        else:
+            await _reply(f"Anotado para **{target_user.display_name}** (recuerdo `#{fact_id}`): _{fact}_")
+        return True
+
+    if kind == "teach_example":
+        inp = str(intent_data.get("input_text") or "").strip()
+        out = str(intent_data.get("ideal_response") or "").strip()
+        ch_id = text_channel.id if text_channel and hasattr(text_channel, "id") else None
+        guild_id = guild.id if guild else None
+        await asyncio.to_thread(
+            database.upsert_user, author.id, author.name, author.display_name
+        )
+        emb, dim = await bot.memory.get_embedding(f"{inp}\n{out}")
+        ex_id = await asyncio.to_thread(
+            database.add_training_example,
+            guild_id,
+            ch_id,
+            author.id,
+            author.display_name,
+            inp,
+            out,
+            "user_taught",
+            emb,
+            dim,
+        )
+        if ex_id is None:
+            await _reply("Ya tenía aprendido un ejemplo casi igual a ese.")
+        else:
+            await _reply(f"Aprendido de **{author.display_name}** (`#{ex_id}`): ante _{inp}_ responderé estilo _{out}_.")
+        return True
+
+    if kind == "channel_summary":
+        if text_channel is None or not hasattr(text_channel, "id"):
+            return True
+        summary_txt = await _build_resumen_text(text_channel.id)
+        await _reply(summary_txt)
+        return True
+
+    if kind == "bot_thoughts":
+        evo_txt = await _build_evolucion_text()
+        await _reply(evo_txt, speak_in_voice=from_voice)
+        return True
+
+    if kind == "bot_status":
+        if text_channel is None or not hasattr(text_channel, "id"):
+            return True
+        st_txt = await _build_estado_text(text_channel.id, guild.id if guild else None)
+        await _reply(st_txt)
+        return True
+
+    return False
+
+
+async def _handle_voice_intent_dispatch(
+    guild: discord.Guild,
+    member: discord.Member,
+    text_channel: discord.abc.Messageable | None,
+    intent_data: dict[str, Any],
+) -> bool:
+    return await handle_natural_intent(
+        intent_data,
+        guild=guild,
+        text_channel=text_channel,
+        author=member,
+        mentions=[],
+        from_voice=True,
+    )
+
+
+bot.voice_manager.intent_callback = _handle_voice_intent_dispatch
+
+
+@bot.event
+async def on_ready() -> None:
+    if bot.user is not None:
+        logger.info("Ultron conectado como %s (ID: %s)", bot.user, bot.user.id)
+    for guild in bot.guilds:
+        try:
+            await bot.presence.sync_guild_on_ready(guild)
+        except Exception:
+            logger.exception("Error sincronizando presencia/voz inicial en %s", guild.name)
+
+
+@bot.event
+async def on_presence_update(before: discord.Member, after: discord.Member) -> None:
+    await bot.presence.on_presence_update(before, after)
+
+
+@bot.event
+async def on_voice_state_update(
+    member: discord.Member,
+    before: discord.VoiceState,
+    after: discord.VoiceState,
+) -> None:
+    await bot.presence.on_voice_state_update(member, before, after)
+
+
+async def _should_reply_spontaneously(
+    channel_id: int,
+    channel_cfg: dict,
+    cleaned_content: str,
+) -> bool:
+    if has_ultron_wake_word(cleaned_content):
+        return True
+    if _is_filler_message(cleaned_content):
+        return False
+
+    min_msgs = int(channel_cfg.get("min_messages_between") or 4)
+    min_secs = int(channel_cfg.get("min_seconds_between") or 120)
+    chance = float(channel_cfg.get("spontaneous_chance") or 0.35)
+
+    last_bot_at = channel_cfg.get("last_bot_message_at")
+    if isinstance(last_bot_at, datetime):
+        elapsed = (datetime.now() - last_bot_at).total_seconds()
+        if elapsed < min_secs:
+            return False
+
+    human_msgs = await asyncio.to_thread(
+        database.count_human_messages_since_last_bot, channel_id
+    )
+    if human_msgs < min_msgs:
+        return False
+
+    return random.random() < chance
+
+
+@bot.event
+async def on_message(message: discord.Message) -> None:
+    if message.author.bot:
+        return
+
+    if message.content.startswith("!"):
+        await bot.process_commands(message)
+        return
+
+    if bot.user is None:
+        return
+
+    is_mentioned = bot.user in message.mentions
+    is_reply_to_bot = await bot._is_reply_to_me(message)
+    channel_cfg = await asyncio.to_thread(
+        database.get_channel_settings, message.channel.id
+    )
+
+    enabled = bool(channel_cfg and channel_cfg.get("enabled"))
+    mode = str(channel_cfg.get("mode") or "off") if channel_cfg else "off"
+    channel_speaking = enabled and mode in ("always", "spontaneous")
+
+    cleaned_content = clean_discord_content(message, bot.user)
+    guild_id = message.guild.id if message.guild else None
+    pending_sess = bot.voice_manager.get_pending_training_for_user(
+        guild_id, message.author.id
+    )
+    pending_consent_for_author = bool(
+        pending_sess and pending_sess.state == "awaiting_consent"
+    )
+    pend_intent = (
+        intent_router.detect_natural_intent(
+            cleaned_content, pending_voice_training_for_speaker=True
+        )
+        if pending_consent_for_author
+        else None
+    )
+
+    mentioned_ids = [
+        u.id for u in message.mentions if not u.bot and u.id != bot.user.id
+    ]
+    has_other_mentions = len(mentioned_ids) > 0
+    called_by_name = has_ultron_wake_word(cleaned_content)
+    addressed_directly = (
+        is_mentioned
+        or is_reply_to_bot
+        or (called_by_name and mode != "listen")
+        or (pend_intent is not None)
+    )
+
+    silence_requested = is_silence_request_for_bot(
+        cleaned_content,
+        is_mentioned=is_mentioned,
+        is_reply_to_bot=is_reply_to_bot,
+        has_other_mentions=has_other_mentions,
+        channel_speaking=channel_speaking,
+    )
+    unmute_requested = is_unmute_request_for_bot(
+        cleaned_content,
+        is_mentioned=is_mentioned,
+        is_reply_to_bot=is_reply_to_bot,
+    )
+
+    should_listen = (
+        addressed_directly
+        or (enabled and mode in ("always", "spontaneous", "listen"))
+        or silence_requested
+        or unmute_requested
+    )
+    if not should_listen:
+        return
+
+    has_direct_images = any(
+        bot.vision.is_image_attachment(att) for att in (message.attachments or [])
+    )
+
+    if not cleaned_content and not has_direct_images:
+        if is_mentioned or is_reply_to_bot:
+            cleaned_content = "(te mencionó sin escribir texto)"
+        else:
+            return
+
+    guild_id = message.guild.id if message.guild else None
+    created_dt = message.created_at.astimezone().replace(tzinfo=None)
+    channel_name = getattr(message.channel, "name", str(message.channel.id))
+
+    lock = bot.channel_locks[message.channel.id]
+    try:
+        async with lock:
+            await asyncio.to_thread(
+                database.upsert_user,
+                message.author.id,
+                message.author.name,
+                message.author.display_name,
+            )
+            for mentioned in message.mentions:
+                if not mentioned.bot and mentioned.id != bot.user.id:
+                    await asyncio.to_thread(
+                        database.upsert_user,
+                        mentioned.id,
+                        mentioned.name,
+                        mentioned.display_name,
+                    )
+
+            stored_content = cleaned_content
+            should_analyze_ref_image = addressed_directly and message.reference is not None
+            if has_direct_images or should_analyze_ref_image:
+                image_descs = await bot.vision.analyze_discord_message_images(
+                    message,
+                    user_hint=cleaned_content,
+                )
+                if image_descs:
+                    img_block = "\n".join(f"[Imagen adjunta: {d}]" for d in image_descs)
+                    stored_content = f"{cleaned_content}\n{img_block}".strip()
+
+            if not stored_content:
+                return
+
+            await asyncio.to_thread(
+                database.save_message,
+                guild_id,
+                message.channel.id,
+                message.author.id,
+                message.author.display_name,
+                "user",
+                stored_content,
+                message.id,
+                created_dt,
+            )
+
+            should_reply = False
+            if silence_requested:
+                await asyncio.to_thread(
+                    database.set_channel_mode, message.channel.id, "listen", True
+                )
+                await asyncio.to_thread(
+                    database.set_channel_proactive, message.channel.id, False, None
+                )
+                try:
+                    await message.add_reaction("🤐")
+                except discord.HTTPException:
+                    pass
+            elif mode in ("listen", "off") and unmute_requested:
+                await asyncio.to_thread(
+                    database.set_channel_mode, message.channel.id, "spontaneous", True
+                )
+                should_reply = True
+            elif addressed_directly:
+                should_reply = True
+            elif enabled and mode == "always":
+                should_reply = True
+            elif enabled and mode == "spontaneous" and channel_cfg is not None:
+                should_reply = await _should_reply_spontaneously(
+                    message.channel.id, channel_cfg, stored_content
+                )
+
+            if should_reply:
+                img_gen_prompt = extract_image_gen_prompt(cleaned_content)
+                natural_intent = (
+                    pend_intent
+                    if pend_intent is not None
+                    else (
+                        intent_router.detect_natural_intent(cleaned_content)
+                        if addressed_directly
+                        else None
+                    )
+                )
+                if natural_intent is not None:
+                    async with message.channel.typing():
+                        handled = await handle_natural_intent(
+                            natural_intent,
+                            guild=message.guild,
+                            text_channel=message.channel,
+                            author=message.author,
+                            mentions=list(message.mentions),
+                            from_voice=False,
+                        )
+                    if handled:
+                        await asyncio.to_thread(
+                            database.touch_channel_bot_activity,
+                            message.channel.id,
+                            False,
+                        )
+                        natural_handled = True
+                    else:
+                        natural_handled = False
+                else:
+                    natural_handled = False
+
+                if not natural_handled and img_gen_prompt and (addressed_directly or mode == "always"):
+                    async with message.channel.typing():
+                        png_bytes, en_prompt = await bot.image_gen.generate_image(
+                            img_gen_prompt,
+                            openai_client=bot.llm.client,
+                            chat_model=bot.llm.model,
+                        )
+                        file_obj = discord.File(
+                            io.BytesIO(png_bytes), filename="ultron_gen.png"
+                        )
+                        caption = f"Aquí tienes: **{img_gen_prompt}**"
+                        sent_msg = await message.reply(
+                            caption[:1950], file=file_obj, mention_author=False
+                        )
+                        await asyncio.to_thread(
+                            database.save_message,
+                            guild_id,
+                            message.channel.id,
+                            bot.user.id,
+                            bot.user.display_name,
+                            "assistant",
+                            f"[Imagen generada: {img_gen_prompt} ({en_prompt})]",
+                            sent_msg.id if sent_msg else None,
+                        )
+                        await asyncio.to_thread(
+                            database.touch_channel_bot_activity,
+                            message.channel.id,
+                            False,
+                        )
+                elif not natural_handled:
+                    async with message.channel.typing():
+                        web_context = ""
+                        if bot.web.enabled:
+                            urls = bot.web.extract_urls(cleaned_content)
+                            needs_search, is_news = bot.web.should_auto_search(cleaned_content)
+                            if urls or needs_search:
+                                web_context = await bot.web.build_web_context(
+                                    query=cleaned_content,
+                                    urls=urls,
+                                    news=is_news,
+                                    do_search=needs_search,
+                                )
+
+                        live_ctx = await bot.presence.build_live_context_for_llm(
+                            guild=message.guild,
+                            participant_ids=list(
+                                dict.fromkeys([message.author.id] + mentioned_ids)
+                            ),
+                            active_voice_channel_id=bot.voice_manager.get_active_voice_channel_id(
+                                guild_id
+                            ),
+                        )
+
+                        reply_text = await bot.llm.generate_reply(
+                            channel_id=message.channel.id,
+                            current_user_id=message.author.id,
+                            extra_user_ids=mentioned_ids,
+                            bot_user_id=bot.user.id,
+                            guild_id=guild_id,
+                            web_context=web_context,
+                            live_server_context=live_ctx,
+                        )
+
+                        sent_msg = await send_chunked_reply(
+                            message,
+                            reply_text,
+                            reply_to_message=(is_mentioned or is_reply_to_bot or called_by_name),
+                        )
+
+                        await asyncio.to_thread(
+                            database.save_message,
+                            guild_id,
+                            message.channel.id,
+                            bot.user.id,
+                            bot.user.display_name,
+                            "assistant",
+                            reply_text,
+                            sent_msg.id if sent_msg else None,
+                        )
+                        await asyncio.to_thread(
+                            database.touch_channel_bot_activity,
+                            message.channel.id,
+                            False,
+                        )
+
+        bot.schedule_fact_extraction(
+            discord_user_id=message.author.id,
+            display_name=message.author.display_name,
+            message_content=stored_content,
+        )
+        bot.schedule_incremental_consolidation(
+            guild_id=guild_id,
+            channel_id=message.channel.id,
+            channel_name=channel_name,
+        )
+        bot.schedule_evolution_check(guild_id=guild_id, channel_id=message.channel.id)
+    except Exception:
+        logger.exception("Error procesando mensaje en canal %s", message.channel.id)
+        if is_mentioned or is_reply_to_bot or (enabled and mode == "always"):
+            try:
+                await message.channel.send(
+                    "Se me cruzaron los cables intentando responder. Revisa que Ollama y PostgreSQL estén vivos."
+                )
+            except discord.HTTPException:
+                pass
+
+
+@bot.command(name="activar_canal")
+async def activar_canal(ctx: commands.Context) -> None:
+    """Activa respuestas automáticas a todo en el canal actual (modo siempre)."""
+    await asyncio.to_thread(database.set_channel_active, ctx.channel.id, True)
+    await ctx.send(
+        f"Listo. Ya quedé encendido en <#{ctx.channel.id}> (modo **siempre**) y voy a responder todo por aquí."
+    )
+
+
+@bot.command(name="desactivar_canal")
+async def desactivar_canal(ctx: commands.Context) -> None:
+    """Desactiva las respuestas automáticas en el canal actual."""
+    await asyncio.to_thread(database.set_channel_active, ctx.channel.id, False)
+    await ctx.send(
+        f"Entendido, me callo en <#{ctx.channel.id}>. Si me necesitas, mencióname o respóndeme."
+    )
+
+
+@bot.command(name="callate", aliases=["silencio", "no_hables", "solo_lee"])
+async def callate(ctx: commands.Context) -> None:
+    """Pasa el canal a modo solo lectura (listen) y apaga proactivo sin hablar."""
+    await asyncio.to_thread(database.set_channel_mode, ctx.channel.id, "listen", True)
+    await asyncio.to_thread(database.set_channel_proactive, ctx.channel.id, False, None)
+    try:
+        await ctx.message.add_reaction("🤐")
+    except discord.HTTPException:
+        pass
+
+
+@bot.command(name="habla", aliases=["vuelve", "despierta"])
+async def habla(ctx: commands.Context) -> None:
+    """Reactiva el modo espontáneo en el canal actual."""
+    await asyncio.to_thread(database.set_channel_mode, ctx.channel.id, "spontaneous", True)
+    await ctx.send(f"Ya volví a hablar en <#{ctx.channel.id}> (modo **espontáneo**).")
+
+
+@bot.command(name="autonomo")
+async def autonomo(ctx: commands.Context, accion: str | None = None) -> None:
+    """Activa o desactiva la autonomía completa (espontáneo + proactivo) en el canal."""
+    if accion is None:
+        cfg = await asyncio.to_thread(database.get_channel_settings, ctx.channel.id)
+        if not cfg:
+            await ctx.send(
+                "Este canal no tiene configuración autónoma aún. Usa `!autonomo on` para encenderlo."
+            )
+            return
+        mode_lbl = MODE_LABELS_ES.get(cfg["mode"], cfg["mode"])
+        proact = "ON" if cfg["proactive_enabled"] else "OFF"
+        pct = int(round(float(cfg["spontaneous_chance"]) * 100))
+        await ctx.send(
+            f"**Estado autónomo en <#{ctx.channel.id}>:**\n"
+            f"- Modo: **{mode_lbl}** (activo: `{cfg['enabled']}`)\n"
+            f"- Probabilidad espontánea: `{pct}%` (mín `{cfg['min_messages_between']}` msgs y `{cfg['min_seconds_between']}s`)\n"
+            f"- Proactivo por silencio: **{proact}** (`{cfg['proactive_silence_minutes']} min`)"
+        )
+        return
+
+    norm = accion.strip().lower()
+    if norm in ("on", "activar", "si", "sí", "1", "true"):
+        await asyncio.to_thread(database.set_channel_mode, ctx.channel.id, "spontaneous", True)
+        cfg = await asyncio.to_thread(database.set_channel_proactive, ctx.channel.id, True, None)
+        pct = int(round(float(cfg["spontaneous_chance"]) * 100))
+        await ctx.send(
+            f"Modo **autónomo ACTIVADO** en <#{ctx.channel.id}>.\n"
+            f"Ahora escucharé todo, me meteré de forma espontánea (`{pct}%`, cooldown `{cfg['min_messages_between']}` msgs / `{cfg['min_seconds_between']}s`) "
+            f"y reviviré el chat tras `{cfg['proactive_silence_minutes']} min` de silencio."
+        )
+    elif norm in ("off", "desactivar", "no", "0", "false"):
+        await asyncio.to_thread(database.set_channel_mode, ctx.channel.id, "listen", True)
+        await asyncio.to_thread(database.set_channel_proactive, ctx.channel.id, False, None)
+        await ctx.send(
+            f"Modo autónomo **desactivado** en <#{ctx.channel.id}>. "
+            "Sigo memorizando en modo `escucha`, pero solo responderé cuando me mencionen o me respondan."
+        )
+    else:
+        await ctx.send("Usa `!autonomo on`, `!autonomo off` o `!autonomo` para ver el estado.")
+
+
+@bot.command(name="modo")
+async def modo(ctx: commands.Context, nombre_modo: str) -> None:
+    """Cambia el modo del canal: siempre, espontaneo, escucha u off."""
+    key = nombre_modo.strip().lower()
+    internal_mode = MODE_ALIASES.get(key)
+    if not internal_mode:
+        await ctx.send(
+            "Modo no válido. Opciones: `siempre`, `espontaneo`, `escucha` o `off`."
+        )
+        return
+
+    cfg = await asyncio.to_thread(
+        database.set_channel_mode, ctx.channel.id, internal_mode, internal_mode != "off"
+    )
+    label = MODE_LABELS_ES.get(cfg["mode"], cfg["mode"])
+    await ctx.send(f"Modo de <#{ctx.channel.id}> cambiado a **{label}**.")
+
+
+@bot.command(name="frecuencia")
+async def frecuencia(
+    ctx: commands.Context,
+    probabilidad: float,
+    min_mensajes: int | None = None,
+    min_segundos: int | None = None,
+) -> None:
+    """Ajusta probabilidad (0-100%) y cooldowns para el modo espontáneo."""
+    chance = probabilidad / 100.0 if probabilidad > 1.0 else probabilidad
+    if not (0.0 <= chance <= 1.0):
+        await ctx.send("Indica una probabilidad entre `0` y `100` (por ejemplo `!frecuencia 35 4 120`).")
+        return
+
+    cfg = await asyncio.to_thread(
+        database.update_channel_spontaneous_config,
+        ctx.channel.id,
+        chance,
+        min_mensajes,
+        min_segundos,
+    )
+    pct = int(round(float(cfg["spontaneous_chance"]) * 100))
+    await ctx.send(
+        f"Frecuencia espontánea en <#{ctx.channel.id}> actualizada: "
+        f"**{pct}%** | mínimo `{cfg['min_messages_between']}` mensajes | cooldown `{cfg['min_seconds_between']}s`."
+    )
+
+
+@bot.command(name="proactivo")
+async def proactivo(
+    ctx: commands.Context,
+    estado: str,
+    minutos_silencio: int | None = None,
+) -> None:
+    """Activa o desactiva que Ultron inicie conversación tras silencio."""
+    norm = estado.strip().lower()
+    if norm in ("on", "activar", "si", "sí", "1", "true"):
+        enabled = True
+    elif norm in ("off", "desactivar", "no", "0", "false"):
+        enabled = False
+    else:
+        await ctx.send("Usa `!proactivo on [minutos]` o `!proactivo off`.")
+        return
+
+    cfg = await asyncio.to_thread(
+        database.set_channel_proactive, ctx.channel.id, enabled, minutos_silencio
+    )
+    if enabled:
+        await ctx.send(
+            f"Mensajes proactivos **ACTIVADOS** en <#{ctx.channel.id}> tras `{cfg['proactive_silence_minutes']}` minutos de silencio."
+        )
+    else:
+        await ctx.send(f"Mensajes proactivos **desactivados** en <#{ctx.channel.id}>.")
+
+
+@bot.command(name="horario")
+async def horario(ctx: commands.Context, hora_inicio: int, hora_fin: int) -> None:
+    """Define el horario (0-23) en que Ultron puede enviar mensajes proactivos."""
+    if not (0 <= hora_inicio <= 23 and 0 <= hora_fin <= 23):
+        await ctx.send("Las horas deben estar entre `0` y `23` (ejemplo: `!horario 9 2` para 9 AM a 2 AM).")
+        return
+
+    await asyncio.to_thread(database.set_proactive_hours, hora_inicio, hora_fin)
+    await ctx.send(
+        f"Horario proactivo guardado: de **{hora_inicio:02d}:00** a **{hora_fin:02d}:00**."
+    )
+
+
+@bot.command(name="estado")
+async def estado(ctx: commands.Context) -> None:
+    """Muestra la configuración del canal y estadísticas de memoria histórica."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    cfg = await asyncio.to_thread(database.get_channel_settings, ctx.channel.id)
+    stats = await asyncio.to_thread(database.get_channel_stats, ctx.channel.id, guild_id)
+    profile = await asyncio.to_thread(database.get_channel_profile, ctx.channel.id)
+    start_h, end_h = await asyncio.to_thread(database.get_proactive_hours)
+
+    if cfg:
+        mode_lbl = MODE_LABELS_ES.get(cfg["mode"], cfg["mode"])
+        pct = int(round(float(cfg["spontaneous_chance"]) * 100))
+        proact = "ON" if cfg["proactive_enabled"] else "OFF"
+        cfg_block = (
+            f"- Canal activo: `{cfg['enabled']}` | Modo: **{mode_lbl}**\n"
+            f"- Espontáneo: `{pct}%` | mín `{cfg['min_messages_between']}` msgs | cooldown `{cfg['min_seconds_between']}s`\n"
+            f"- Proactivo: **{proact}** (silencio `{cfg['proactive_silence_minutes']} min`, horario `{start_h:02d}:00–{end_h:02d}:00`)"
+        )
+    else:
+        cfg_block = (
+            f"- Canal no registrado en `active_channels` (solo menciones/replies)\n"
+            f"- Horario proactivo global: `{start_h:02d}:00–{end_h:02d}:00`"
+        )
+
+    profile_status = (
+        f"Sí (analizados `{profile['total_messages_analyzed']}` msgs)"
+        if profile
+        else "No consolidado todavía (usa `!aprender_canal`)"
+    )
+
+    msg = (
+        f"**Estado de Ultron en <#{ctx.channel.id}>**\n"
+        f"{cfg_block}\n\n"
+        f"**Memoria en PostgreSQL:**\n"
+        f"- Mensajes guardados en este canal: `{stats['channel_messages']}`\n"
+        f"- Pendientes por consolidar: `{stats['unconsolidated_messages']}`\n"
+        f"- Episodios consolidados (`memory_episodes`): `{stats['channel_episodes']}`\n"
+        f"- Perfil del canal: {profile_status}\n"
+        f"- Recuerdos de usuarios (`user_facts`): `{stats['total_user_facts']}`\n"
+        f"- Lore del servidor (`server_lore`): `{stats['guild_lore_count']}`\n"
+        f"- Ejemplos enseñados (`training_examples`): `{stats['training_examples_count']}` | Perfiles: `{stats['user_profiles_count']}`\n"
+        f"- Personalidad v`{stats['personality_version']}` (ánimo: _{stats['current_mood']}_, pensamientos: `{stats['thoughts_count']}`)\n"
+        f"- Modelos: chat `{bot.llm.model}` | embeddings `{bot.memory.embed_model}` | visión `{bot.vision.model}` | img `{bot.image_gen.model_id}`"
+    )
+    await send_chunked_ctx(ctx, msg)
+
+
+@bot.command(name="aprender_canal")
+async def aprender_canal(ctx: commands.Context, limite: int | None = None) -> None:
+    """Lee el historial completo (o últimos N mensajes) del canal y ordena las ideas en memoria."""
+    if limite is not None and limite <= 0:
+        await ctx.send("El límite debe ser un número mayor que 0 (o déjalo vacío para leer todo).")
+        return
+
+    status_msg = await ctx.send(
+        f"Iniciando lectura del historial de <#{ctx.channel.id}>... "
+        "Puedes detenerlo en cualquier momento con `!detener_aprendizaje` sin perder lo ya guardado."
+    )
+
+    async def report_progress(text: str) -> None:
+        try:
+            await status_msg.edit(content=text[:1950])
+        except discord.HTTPException:
+            pass
+
+    try:
+        res = await bot.memory.ingest_discord_channel(
+            ctx.channel,
+            limit=limite,
+            progress_callback=report_progress,
+        )
+        if res.get("up_to_date"):
+            await status_msg.edit(
+                content=f"<#{ctx.channel.id}> ya está al día (no había mensajes nuevos ni pendientes por ordenar)."
+            )
+            return
+
+        if res.get("cancelled"):
+            prefix = "Aprendizaje detenido limpiamente en"
+        elif res.get("resumed"):
+            prefix = "Reanudado desde el último punto y completado en"
+        else:
+            prefix = "Listo, ya absorbí y ordené"
+        summary_msg = (
+            f"{prefix} <#{ctx.channel.id}>:\n"
+            f"- Mensajes nuevos revisados en Discord: `{res['messages_fetched']}` (`{res['messages_inserted']}` nuevos en BD)\n"
+            f"- Episodios creados: `{res['episodes_created']}`\n"
+            f"- Datos de usuarios guardados: `{res['facts_added']}`\n"
+            f"- Lore / chistes internos guardados: `{res['lore_added']}`\n"
+            "Usa `!resumen` o `!lore` para ver lo que entendí."
+        )
+        await status_msg.edit(content=summary_msg[:1950])
+    except RuntimeError as exc:
+        await status_msg.edit(content=str(exc))
+    except discord.Forbidden:
+        await status_msg.edit(
+            content="No tengo permiso para leer el historial de este canal (`Read Message History`)."
+        )
+    except Exception:
+        logger.exception("Fallo en !aprender_canal para %s", ctx.channel.id)
+        await status_msg.edit(
+            content="Ocurrió un error leyendo o consolidando el historial de este canal. Revisa la consola."
+        )
+
+
+@bot.command(name="aprender_servidor")
+async def aprender_servidor(
+    ctx: commands.Context,
+    limite_por_canal: int | None = None,
+) -> None:
+    """Lee y consolida el historial de todos los canales de texto accesibles del servidor."""
+    if ctx.guild is None:
+        await ctx.send("Este comando solo funciona dentro de un servidor.")
+        return
+    if limite_por_canal is not None and limite_por_canal <= 0:
+        await ctx.send("El límite por canal debe ser mayor que 0.")
+        return
+
+    me = ctx.guild.me
+    channels = [
+        ch
+        for ch in ctx.guild.text_channels
+        if me is None
+        or (
+            ch.permissions_for(me).view_channel
+            and ch.permissions_for(me).read_message_history
+        )
+    ]
+    if not channels:
+        await ctx.send("No encontré canales de texto con permiso para leer historial.")
+        return
+
+    bot.memory.clear_cancel()
+    status_msg = await ctx.send(
+        f"Voy a leer y consolidar **{len(channels)}** canales de texto del servidor... "
+        "(Usa `!detener_aprendizaje` si quieres pausarlo guardando todo el avance)."
+    )
+
+    total_fetched = 0
+    total_inserted = 0
+    total_episodes = 0
+    total_facts = 0
+    total_lore = 0
+    up_to_date_channels = 0
+    failed_channels: list[str] = []
+
+    for idx, ch in enumerate(channels, start=1):
+        if bot.memory.is_cancel_requested():
+            break
+        try:
+            await status_msg.edit(
+                content=f"Revisando/retomando canal {idx}/{len(channels)}: <#{ch.id}>..."
+            )
+        except discord.HTTPException:
+            pass
+
+        try:
+            res = await bot.memory.ingest_discord_channel(
+                ch, limit=limite_por_canal, progress_callback=None, reset_cancel=False
+            )
+            if res.get("up_to_date"):
+                up_to_date_channels += 1
+            total_fetched += res["messages_fetched"]
+            total_inserted += res["messages_inserted"]
+            total_episodes += res["episodes_created"]
+            total_facts += res["facts_added"]
+            total_lore += res["lore_added"]
+            if res.get("cancelled"):
+                break
+        except Exception as exc:
+            logger.warning("Error ingiriendo canal #%s: %s", ch.name, exc)
+            failed_channels.append(f"#{ch.name}")
+
+    header = (
+        f"Aprendizaje de **{ctx.guild.name}** detenido limpiamente (progreso guardado)"
+        if bot.memory.is_cancel_requested()
+        else f"Aprendizaje incremental de **{ctx.guild.name}** completado ({len(channels)} canales)"
+    )
+    final_lines = [
+        f"{header}:",
+        f"- Canales ya al día (omitidos al instante): `{up_to_date_channels}`",
+        f"- Mensajes nuevos revisados: `{total_fetched}` (`{total_inserted}` nuevos en BD)",
+        f"- Episodios creados: `{total_episodes}`",
+        f"- Datos personales (`user_facts`): `{total_facts}`",
+        f"- Lore del servidor (`server_lore`): `{total_lore}`",
+    ]
+    if failed_channels:
+        final_lines.append(f"- Con error/omitidos: {', '.join(failed_channels)}")
+
+    await send_chunked_ctx(ctx, "\n".join(final_lines))
+
+
+@bot.command(name="detener_aprendizaje", aliases=["parar_aprendizaje", "cancelar_aprendizaje"])
+async def detener_aprendizaje(ctx: commands.Context) -> None:
+    """Detiene limpiamente el aprendizaje histórico en curso conservando todo el avance."""
+    if not bot.memory._global_ingestion_lock.locked():
+        await ctx.send("No hay ningún aprendizaje histórico corriendo ahora mismo.")
+        return
+    bot.memory.request_cancel()
+    await ctx.send(
+        "Entendido. Deteniendo el aprendizaje apenas termine el bloque actual (todo lo ya procesado queda guardado en PostgreSQL)."
+    )
+
+
+@bot.command(name="resumen")
+async def resumen(ctx: commands.Context) -> None:
+    """Muestra el resumen panorámico consolidado del canal actual."""
+    profile = await asyncio.to_thread(database.get_channel_profile, ctx.channel.id)
+    episodes = await asyncio.to_thread(database.get_channel_episodes, ctx.channel.id, 5, True)
+    if not profile:
+        await ctx.send(
+            f"Todavía no hay perfil consolidado para <#{ctx.channel.id}>. "
+            "Ejecuta `!aprender_canal` para que lea y ordene todo el historial."
+        )
+        return
+
+    lines = [
+        f"**Resumen panorámico de <#{ctx.channel.id}>** (`{profile['total_messages_analyzed']}` msgs analizados):",
+        profile["overall_summary"],
+        "",
+        f"**Temas principales:** {profile.get('main_topics') or 'N/A'}",
+        f"**Chistes/dinámicas frecuentes:** {profile.get('running_jokes') or 'N/A'}",
+    ]
+    if episodes:
+        lines.append("\n**Últimos episodios ordenados:**")
+        for ep in episodes:
+            dt = ep.get("end_time") or ep.get("start_time")
+            dt_str = dt.strftime("%Y-%m-%d") if isinstance(dt, datetime) else "sin fecha"
+            lines.append(f"- `[{dt_str}]` **{ep['topic']}**: {ep['summary']}")
+
+    await send_chunked_ctx(ctx, "\n".join(lines))
+
+
+@bot.command(name="lore")
+async def lore(ctx: commands.Context) -> None:
+    """Lista la cultura, apodos y chistes internos guardados del servidor."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    items = await asyncio.to_thread(database.get_server_lore, guild_id, 50)
+    if not items:
+        await ctx.send(
+            "Todavía no hay lore guardado en este servidor. "
+            "Usa `!aprender_canal` o `!agregar_lore Título | Descripción`."
+        )
+        return
+
+    lines = ["**Lore y chistes internos del servidor:**"]
+    for item in items:
+        lines.append(
+            f"`#{item['id']}` `[{item['category']}]` **{item['title']}** — {item['description']} _({item['source']})_"
+        )
+    await send_chunked_ctx(ctx, "\n".join(lines))
+
+
+@bot.command(name="agregar_lore")
+async def agregar_lore(ctx: commands.Context, *, contenido: str) -> None:
+    """Guarda manualmente un chiste interno o tradición: !agregar_lore Título | Descripción"""
+    if "|" not in contenido:
+        await ctx.send("Usa el formato: `!agregar_lore Título | Descripción del chiste o historia`.")
+        return
+
+    title_raw, desc_raw = contenido.split("|", 1)
+    title = title_raw.strip()
+    desc = desc_raw.strip()
+    if not title or not desc:
+        await ctx.send("Tanto el título como la descripción deben tener texto.")
+        return
+
+    guild_id = ctx.guild.id if ctx.guild else None
+    emb, dim = await bot.memory.get_embedding(f"{title}: {desc}")
+    lore_id = await asyncio.to_thread(
+        database.add_server_lore,
+        guild_id,
+        ctx.channel.id,
+        "manual",
+        title[:120],
+        desc,
+        "manual",
+        emb,
+        dim,
+    )
+    if lore_id is None:
+        await ctx.send("Ya tenía guardado un lore prácticamente igual a ese.")
+        return
+    await ctx.send(f"Lore guardado con ID `#{lore_id}`: **{title}** — {desc}")
+
+
+@bot.command(name="olvidar_lore")
+async def olvidar_lore(ctx: commands.Context, lore_id: int) -> None:
+    """Elimina un registro de server_lore por su ID."""
+    deleted = await asyncio.to_thread(database.delete_server_lore, lore_id)
+    if not deleted:
+        await ctx.send(f"No existe ningún registro de lore con el ID `#{lore_id}`.")
+        return
+    await ctx.send(f"Olvidado el lore `#{deleted['id']}`: **{deleted['title']}**")
+
+
+@bot.command(name="buscar_memoria")
+async def buscar_memoria(ctx: commands.Context, *, consulta: str) -> None:
+    """Busca en episodios históricos y lore usando embeddings bge-m3 + FTS."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    res = await bot.memory.retrieve_relevant_memory(
+        channel_id=ctx.channel.id,
+        guild_id=guild_id,
+        query_text=consulta,
+        top_episodes=5,
+        top_lore=5,
+        min_episode_score=0.18,
+    )
+
+    episodes = res.get("episodes") or []
+    lore_items = res.get("lore") or []
+    if not episodes and not lore_items:
+        await ctx.send(f"No encontré recuerdos históricos relevantes para: _{consulta}_")
+        return
+
+    lines = [f"**Resultados en memoria para:** `{consulta}`"]
+    if episodes:
+        lines.append("\n**Episodios históricos:**")
+        for ep in episodes:
+            dt = ep.get("end_time") or ep.get("start_time")
+            dt_str = dt.strftime("%Y-%m-%d") if isinstance(dt, datetime) else "pasado"
+            lines.append(
+                f"- `[{dt_str}]` (score `{ep['score']:.2f}`) **{ep['topic']}**: {ep['summary']}"
+            )
+    if lore_items:
+        lines.append("\n**Lore relacionado:**")
+        for item in lore_items:
+            lines.append(
+                f"- `#{item['id']}` (score `{item['score']:.2f}`) **{item['title']}**: {item['description']}"
+            )
+
+    await send_chunked_ctx(ctx, "\n".join(lines))
+
+
+@bot.command(name="personalidad")
+async def personalidad(ctx: commands.Context, *, nuevo_prompt: str) -> None:
+    """Cambia y guarda en PostgreSQL el system_prompt del bot."""
+    clean_prompt = nuevo_prompt.strip()
+    if not clean_prompt:
+        await ctx.send("Pásame el nuevo prompt después de `!personalidad`.")
+        return
+
+    await asyncio.to_thread(database.set_system_prompt, clean_prompt)
+    await ctx.send("Personalidad actualizada y guardada en PostgreSQL.")
+
+
+@bot.command(name="ver_personalidad")
+async def ver_personalidad(ctx: commands.Context) -> None:
+    """Muestra el system_prompt actual guardado en bot_config."""
+    prompt = await asyncio.to_thread(database.get_system_prompt)
+    await send_chunked_ctx(ctx, f"**Personalidad actual (`system_prompt`):**\n```\n{prompt}\n```")
+
+
+async def _resolve_target_user(
+    ctx: commands.Context,
+    user_id: int,
+) -> discord.Member | discord.User:
+    if ctx.guild is not None:
+        member = ctx.guild.get_member(user_id)
+        if member is not None:
+            return member
+        try:
+            return await ctx.guild.fetch_member(user_id)
+        except (discord.NotFound, discord.HTTPException):
+            pass
+
+    cached = bot.get_user(user_id)
+    if cached is not None:
+        return cached
+    return await bot.fetch_user(user_id)
+
+
+@bot.command(name="recuerda")
+async def recuerda(ctx: commands.Context, *, contenido: str) -> None:
+    """Guarda un dato permanente para ti o para un usuario mencionado."""
+    target_user: discord.Member | discord.User = ctx.author
+    fact_text = contenido.strip()
+
+    match = _USER_MENTION_PREFIX_RE.match(fact_text)
+    if match:
+        target_id = int(match.group(1))
+        fact_text = match.group(2).strip()
+        try:
+            target_user = await _resolve_target_user(ctx, target_id)
+        except (discord.NotFound, discord.HTTPException):
+            await ctx.send("No pude encontrar a ese usuario para guardarle el dato.")
+            return
+
+    if not fact_text:
+        await ctx.send("Dime qué quieres que recuerde después de `!recuerda`.")
+        return
+
+    await asyncio.to_thread(
+        database.upsert_user,
+        target_user.id,
+        target_user.name,
+        target_user.display_name,
+    )
+    fact_id = await asyncio.to_thread(
+        database.add_user_fact,
+        target_user.id,
+        fact_text,
+        "manual",
+    )
+    if fact_id is None:
+        await ctx.send(
+            f"Eso ya lo tenía guardado para **{target_user.display_name}** (o era casi idéntico)."
+        )
+        return
+
+    await ctx.send(
+        f"Anotado para **{target_user.display_name}** con ID `#{fact_id}`: {fact_text}"
+    )
+
+
+@bot.command(name="memoria")
+async def memoria(
+    ctx: commands.Context,
+    usuario: discord.Member | discord.User | None = None,
+) -> None:
+    """Lista los recuerdos guardados en user_facts con su ID."""
+    target = usuario or ctx.author
+    facts = await asyncio.to_thread(database.get_user_facts, target.id)
+    if not facts:
+        await ctx.send(f"No tengo recuerdos guardados de **{target.display_name}** todavía.")
+        return
+
+    lines = [f"**Memoria guardada de {target.display_name}:**"]
+    for item in facts:
+        lines.append(f"`#{item['id']}` — {item['fact']} _({item['source']})_")
+
+    await send_chunked_ctx(ctx, "\n".join(lines))
+
+
+@bot.command(name="olvida")
+async def olvida(ctx: commands.Context, fact_id: int) -> None:
+    """Elimina un dato de user_facts por su ID."""
+    deleted = await asyncio.to_thread(database.delete_user_fact, fact_id)
+    if not deleted:
+        await ctx.send(f"No existe ningún recuerdo con el ID `#{fact_id}`.")
+        return
+
+    await ctx.send(f"Olvidado el recuerdo `#{deleted['id']}`: _{deleted['fact']}_")
+
+
+@bot.command(name="reset")
+async def reset(ctx: commands.Context) -> None:
+    """Borra solo el historial reciente de este canal sin tocar user_facts ni memoria consolidada."""
+    deleted_count = await asyncio.to_thread(
+        database.clear_channel_messages, ctx.channel.id
+    )
+    await ctx.send(
+        f"Historial reciente borrado ({deleted_count} mensajes en este canal). "
+        "La memoria a largo plazo (`user_facts`, episodios y lore) sigue intacta."
+    )
+
+
+@bot.command(name="ver")
+async def ver(ctx: commands.Context, *, pregunta: str = "") -> None:
+    """Analiza la imagen adjunta (o del mensaje respondido) con visión local."""
+    async with ctx.channel.typing():
+        descs = await bot.vision.analyze_discord_message_images(
+            ctx.message, user_hint=pregunta
+        )
+        if not descs:
+            await ctx.send(
+                "No encontré ninguna imagen adjunta ni en el mensaje al que respondes."
+            )
+            return
+
+        guild_id = ctx.guild.id if ctx.guild else None
+        await asyncio.to_thread(
+            database.upsert_user,
+            ctx.author.id,
+            ctx.author.name,
+            ctx.author.display_name,
+        )
+        img_block = "\n".join(f"[Imagen adjunta: {d}]" for d in descs)
+        content = f"{pregunta.strip()}\n{img_block}".strip()
+        await asyncio.to_thread(
+            database.save_message,
+            guild_id,
+            ctx.channel.id,
+            ctx.author.id,
+            ctx.author.display_name,
+            "user",
+            content,
+            ctx.message.id,
+            ctx.message.created_at.astimezone().replace(tzinfo=None),
+        )
+        reply = await bot.llm.generate_reply(
+            channel_id=ctx.channel.id,
+            current_user_id=ctx.author.id,
+            bot_user_id=bot.user.id if bot.user else None,
+            guild_id=guild_id,
+        )
+        sent = await send_chunked_reply(ctx.message, reply, reply_to_message=True)
+        if bot.user:
+            await asyncio.to_thread(
+                database.save_message,
+                guild_id,
+                ctx.channel.id,
+                bot.user.id,
+                bot.user.display_name,
+                "assistant",
+                reply,
+                sent.id if sent else None,
+            )
+
+
+@bot.command(name="imagina", aliases=["generar", "dibuja", "imagen"])
+async def imagina(ctx: commands.Context, *, prompt: str) -> None:
+    """Genera una imagen localmente en tu RTX 5060 Ti con SDXL-Turbo."""
+    clean_p = prompt.strip()
+    if not clean_p:
+        await ctx.send("Dime qué quieres que dibuje después de `!imagina`.")
+        return
+
+    status_msg = await ctx.send(f"Generando imagen para: **{clean_p}** ...")
+    try:
+        async with ctx.channel.typing():
+            png_bytes, en_prompt = await bot.image_gen.generate_image(
+                clean_p,
+                openai_client=bot.llm.client,
+                chat_model=bot.llm.model,
+            )
+            file_obj = discord.File(io.BytesIO(png_bytes), filename="ultron_gen.png")
+            sent = await ctx.reply(
+                f"Listo (`{clean_p}`)", file=file_obj, mention_author=False
+            )
+            try:
+                await status_msg.delete()
+            except discord.HTTPException:
+                pass
+            if bot.user:
+                await asyncio.to_thread(
+                    database.save_message,
+                    ctx.guild.id if ctx.guild else None,
+                    ctx.channel.id,
+                    bot.user.id,
+                    bot.user.display_name,
+                    "assistant",
+                    f"[Imagen generada: {clean_p} ({en_prompt})]",
+                    sent.id if sent else None,
+                )
+    except Exception:
+        logger.exception("Error generando imagen para '%s'", clean_p)
+        await status_msg.edit(content="Falló la generación de imagen en GPU. Revisa la consola.")
+
+
+@bot.command(name="buscar", aliases=["web", "internet"])
+async def buscar(ctx: commands.Context, *, consulta: str) -> None:
+    """Busca en internet en tiempo real y responde como Ultron."""
+    q = consulta.strip()
+    if not q:
+        await ctx.send("Escribe lo que quieres buscar después de `!buscar`.")
+        return
+
+    async with ctx.channel.typing():
+        _, is_news = bot.web.should_auto_search(q)
+        web_ctx = await bot.web.build_web_context(query=q, news=is_news, do_search=True)
+        if not web_ctx:
+            await ctx.send("No encontré resultados en internet para esa búsqueda.")
+            return
+
+        guild_id = ctx.guild.id if ctx.guild else None
+        await asyncio.to_thread(
+            database.upsert_user,
+            ctx.author.id,
+            ctx.author.name,
+            ctx.author.display_name,
+        )
+        await asyncio.to_thread(
+            database.save_message,
+            guild_id,
+            ctx.channel.id,
+            ctx.author.id,
+            ctx.author.display_name,
+            "user",
+            f"[Búsqueda web]: {q}",
+            ctx.message.id,
+            ctx.message.created_at.astimezone().replace(tzinfo=None),
+        )
+        reply = await bot.llm.generate_reply(
+            channel_id=ctx.channel.id,
+            current_user_id=ctx.author.id,
+            bot_user_id=bot.user.id if bot.user else None,
+            guild_id=guild_id,
+            web_context=web_ctx,
+        )
+        sent = await send_chunked_reply(ctx.message, reply, reply_to_message=True)
+        if bot.user:
+            await asyncio.to_thread(
+                database.save_message,
+                guild_id,
+                ctx.channel.id,
+                bot.user.id,
+                bot.user.display_name,
+                "assistant",
+                reply,
+                sent.id if sent else None,
+            )
+
+
+@bot.command(name="leer_web")
+async def leer_web(ctx: commands.Context, url: str) -> None:
+    """Lee una página web pública y la comenta/resume."""
+    async with ctx.channel.typing():
+        page = await bot.web.fetch_url_text(url.strip(), max_chars=2400)
+        if not page or not page.get("text"):
+            await ctx.send("No pude leer esa URL (verifica que sea un enlace público http/https válido).")
+            return
+
+        guild_id = ctx.guild.id if ctx.guild else None
+        await asyncio.to_thread(
+            database.upsert_user,
+            ctx.author.id,
+            ctx.author.name,
+            ctx.author.display_name,
+        )
+        await asyncio.to_thread(
+            database.save_message,
+            guild_id,
+            ctx.channel.id,
+            ctx.author.id,
+            ctx.author.display_name,
+            "user",
+            f"Resume y comenta esta web: {url.strip()}",
+            ctx.message.id,
+            ctx.message.created_at.astimezone().replace(tzinfo=None),
+        )
+        web_ctx = f"[Contenido de {page['title']} ({page['url']})]:\n{page['text']}"
+        reply = await bot.llm.generate_reply(
+            channel_id=ctx.channel.id,
+            current_user_id=ctx.author.id,
+            bot_user_id=bot.user.id if bot.user else None,
+            guild_id=guild_id,
+            web_context=web_ctx,
+        )
+        sent = await send_chunked_reply(ctx.message, reply, reply_to_message=True)
+        if bot.user:
+            await asyncio.to_thread(
+                database.save_message,
+                guild_id,
+                ctx.channel.id,
+                bot.user.id,
+                bot.user.display_name,
+                "assistant",
+                reply,
+                sent.id if sent else None,
+            )
+
+
+@bot.command(name="evolucion", aliases=["pensamientos", "mente"])
+async def evolucion(ctx: commands.Context) -> None:
+    """Muestra la personalidad evolutiva actual, ánimo, jerga y pensamientos propios."""
+    evo = await asyncio.to_thread(database.get_evolution_settings)
+    thoughts = await asyncio.to_thread(database.get_recent_thoughts, 4)
+    history = await asyncio.to_thread(database.get_personality_history, 3)
+
+    lines = [
+        f"**Mente y Evolución de Ultron (v{evo['version']})**",
+        f"- Auto-evolución: `{'ON' if evo['enabled'] else 'OFF'}` (cada `{evo['interval']}` mensajes humanos)",
+        f"- Estado de ánimo actual: **{evo['mood']}**",
+        f"- Jerga absorbida del server: `{evo['slang'] or 'ninguna todavía'}`",
+    ]
+    if thoughts:
+        lines.append("\n**Últimos pensamientos propios:**")
+        for t in thoughts:
+            dt = t.get("created_at")
+            dt_str = dt.strftime("%Y-%m-%d %H:%M") if isinstance(dt, datetime) else ""
+            lines.append(f"- `[{dt_str}]` {t['content']}")
+    if history:
+        lines.append("\n**Cambios recientes en `bot_config`:**")
+        for h in history:
+            lines.append(f"- **v{h['version']}** _({h['source']})_: {h['reflection']}")
+
+    await send_chunked_ctx(ctx, "\n".join(lines))
+
+
+@bot.command(name="evolucionar", aliases=["reflexionar"])
+async def evolucionar(ctx: commands.Context) -> None:
+    """Fuerza a Ultron a reflexionar ahora mismo y actualizar su personalidad en bot_config."""
+    status_msg = await ctx.send("Reflexionando sobre lo que ha pasado en el servidor...")
+    async with ctx.channel.typing():
+        guild_id = ctx.guild.id if ctx.guild else None
+        res = await bot.evolution.reflect_and_evolve(
+            guild_id=guild_id, channel_id=ctx.channel.id, force=True
+        )
+        updated_profiles = await bot.evolution.refresh_user_profiles(max_users=4)
+
+    if not res.get("evolved"):
+        await status_msg.edit(
+            content=f"No pude completar la reflexión (`{res.get('reason')}`)."
+        )
+        return
+
+    msg = (
+        f"Reflexión terminada -> Personalidad **v{res['version']}** "
+        f"(`bot_config` actualizado: `{res['prompt_updated']}`, perfiles actualizados: `{updated_profiles}`)\n"
+        f"- **Pensamiento:** _{res.get('thought') or 'N/A'}_\n"
+        f"- **Nuevo ánimo:** {res.get('mood')}\n"
+        f"- **Jerga absorbida:** {res.get('slang') or 'ninguna'}"
+    )
+    await status_msg.edit(content=msg[:1950])
+
+
+@bot.command(name="auto_evolucion")
+async def auto_evolucion(
+    ctx: commands.Context,
+    estado: str,
+    cada_n_mensajes: int | None = None,
+) -> None:
+    """Activa o desactiva la evolución automática de bot_config."""
+    norm = estado.strip().lower()
+    if norm in ("on", "activar", "si", "sí", "1", "true"):
+        enabled = True
+    elif norm in ("off", "desactivar", "no", "0", "false"):
+        enabled = False
+    else:
+        await ctx.send("Usa `!auto_evolucion on [cada_n_mensajes]` o `!auto_evolucion off`.")
+        return
+
+    evo = await asyncio.to_thread(
+        database.set_evolution_enabled, enabled, cada_n_mensajes
+    )
+    await ctx.send(
+        f"Auto-evolución **{'ACTIVADA' if evo['enabled'] else 'desactivada'}** "
+        f"(reflexiona cada `{evo['interval']}` mensajes humanos)."
+    )
+
+
+@bot.command(name="revertir_personalidad")
+async def revertir_personalidad(ctx: commands.Context, version: int) -> None:
+    """Restaura una versión previa de personality_history en bot_config."""
+    row = await asyncio.to_thread(database.get_personality_version, version)
+    if not row:
+        await ctx.send(f"No encontré la versión `v{version}` en el historial.")
+        return
+
+    current = await asyncio.to_thread(database.get_system_prompt)
+    new_ver = await asyncio.to_thread(
+        database.record_personality_evolution,
+        current,
+        row["new_prompt"],
+        f"Reversión manual a versión v{version}",
+        row.get("learned_slang") or "",
+        row.get("current_mood") or "normal",
+        0,
+        "revert",
+    )
+    await ctx.send(f"Personalidad restaurada desde `v{version}` como nueva **v{new_ver}**.")
+
+
+@bot.command(name="ensena", aliases=["enseña", "entrenar"])
+async def ensena(ctx: commands.Context, *, contenido: str) -> None:
+    """Enseña a Ultron cómo responder: !ensena situación o pregunta | respuesta ideal"""
+    if "|" not in contenido:
+        await ctx.send("Usa el formato: `!ensena situación o frase | respuesta o estilo ideal`.")
+        return
+
+    inp, out = contenido.split("|", 1)
+    inp = inp.strip()
+    out = out.strip()
+    if not inp or not out:
+        await ctx.send("Tanto la entrada como la respuesta ideal deben tener texto.")
+        return
+
+    guild_id = ctx.guild.id if ctx.guild else None
+    await asyncio.to_thread(
+        database.upsert_user,
+        ctx.author.id,
+        ctx.author.name,
+        ctx.author.display_name,
+    )
+    emb, dim = await bot.memory.get_embedding(f"{inp}\n{out}")
+    ex_id = await asyncio.to_thread(
+        database.add_training_example,
+        guild_id,
+        ctx.channel.id,
+        ctx.author.id,
+        ctx.author.display_name,
+        inp,
+        out,
+        "user_taught",
+        emb,
+        dim,
+    )
+    if ex_id is None:
+        await ctx.send("Ya tenía guardado un entrenamiento prácticamente idéntico.")
+        return
+
+    await ctx.send(
+        f"Aprendido de **{ctx.author.display_name}** (ID `#{ex_id}`):\n"
+        f"- Cuando digan: _{inp}_\n- Estilo/respuesta: _{out}_"
+    )
+
+
+@bot.command(name="corregir")
+async def corregir(ctx: commands.Context, *, como_responder: str) -> None:
+    """Corrige la última respuesta de Ultron (o la que estás respondiendo) para que aprenda."""
+    ideal = como_responder.strip()
+    if not ideal:
+        await ctx.send("Dime cómo debí haber respondido después de `!corregir`.")
+        return
+
+    trigger_text = ""
+    if ctx.message.reference and ctx.message.reference.message_id:
+        try:
+            ref_msg = await ctx.channel.fetch_message(ctx.message.reference.message_id)
+            if ref_msg.author.bot:
+                recent = await asyncio.to_thread(database.get_recent_messages, ctx.channel.id, 10)
+                for m in reversed(recent):
+                    if m["role"] == "user":
+                        trigger_text = m["content"]
+                        break
+            else:
+                trigger_text = clean_discord_content(ref_msg, bot.user)
+        except discord.HTTPException:
+            pass
+
+    if not trigger_text:
+        recent = await asyncio.to_thread(database.get_recent_messages, ctx.channel.id, 10)
+        for m in reversed(recent):
+            if m["role"] == "user":
+                trigger_text = m["content"]
+                break
+
+    if not trigger_text:
+        trigger_text = "Conversación general en este canal"
+
+    guild_id = ctx.guild.id if ctx.guild else None
+    await asyncio.to_thread(
+        database.upsert_user,
+        ctx.author.id,
+        ctx.author.name,
+        ctx.author.display_name,
+    )
+    emb, dim = await bot.memory.get_embedding(f"{trigger_text}\n{ideal}")
+    ex_id = await asyncio.to_thread(
+        database.add_training_example,
+        guild_id,
+        ctx.channel.id,
+        ctx.author.id,
+        ctx.author.display_name,
+        trigger_text[:400],
+        ideal,
+        "correction",
+        emb,
+        dim,
+    )
+    if ex_id is None:
+        await ctx.send("Ya tenía anotada una corrección casi igual.")
+        return
+
+    await ctx.send(
+        f"Corrección guardada por **{ctx.author.display_name}** (ID `#{ex_id}`). "
+        f"La próxima vez ante algo parecido a _{trigger_text[:100]}_ lo haré así."
+    )
+
+
+@bot.command(name="entrenamientos")
+async def entrenamientos(ctx: commands.Context) -> None:
+    """Lista los ejemplos enseñados y correcciones guardadas en el servidor."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    items = await asyncio.to_thread(database.get_training_examples, guild_id, 30)
+    if not items:
+        await ctx.send("Todavía no me han enseñado ejemplos. Usa `!ensena situación | respuesta`.")
+        return
+
+    lines = ["**Ejemplos enseñados por el servidor:**"]
+    for item in items:
+        by_who = item.get("taught_by_name") or "Usuario"
+        lines.append(
+            f"`#{item['id']}` ({by_who}) `{item['category']}` — **{item['input_text'][:80]}** -> {item['ideal_response'][:120]}"
+        )
+    await send_chunked_ctx(ctx, "\n".join(lines))
+
+
+@bot.command(name="borrar_entrenamiento")
+async def borrar_entrenamiento(ctx: commands.Context, example_id: int) -> None:
+    """Elimina un ejemplo de training_examples por su ID."""
+    deleted = await asyncio.to_thread(database.delete_training_example, example_id)
+    if not deleted:
+        await ctx.send(f"No existe ningún entrenamiento con ID `#{example_id}`.")
+        return
+    await ctx.send(f"Eliminado entrenamiento `#{deleted['id']}`.")
+
+
+@bot.command(name="escuchar_servidor")
+async def escuchar_servidor(ctx: commands.Context, estado: str = "on") -> None:
+    """Activa modo escucha en todos los canales accesibles del servidor para aprender de todos."""
+    if ctx.guild is None:
+        await ctx.send("Este comando solo funciona en un servidor.")
+        return
+
+    norm = estado.strip().lower()
+    enable_listen = norm in ("on", "activar", "si", "sí", "1", "true")
+    me = ctx.guild.me
+    channels = [
+        ch
+        for ch in ctx.guild.text_channels
+        if me is None
+        or (
+            ch.permissions_for(me).view_channel
+            and ch.permissions_for(me).read_message_history
+        )
+    ]
+    changed = 0
+    for ch in channels:
+        cfg = await asyncio.to_thread(database.get_channel_settings, ch.id)
+        if enable_listen:
+            if not cfg or not cfg.get("enabled") or cfg.get("mode") == "off":
+                await asyncio.to_thread(database.set_channel_mode, ch.id, "listen", True)
+                changed += 1
+        else:
+            if cfg and cfg.get("mode") == "listen":
+                await asyncio.to_thread(database.set_channel_mode, ch.id, "off", False)
+                changed += 1
+
+    if enable_listen:
+        await ctx.send(
+            f"Modo **escucha** activado en `{changed}` canales adicionales de **{ctx.guild.name}** "
+            "(los canales que ya tenían modo `siempre` o `espontáneo` se respetaron sin cambios)."
+        )
+    else:
+        await ctx.send(f"Modo **escucha** apagado en `{changed}` canales.")
+
+
+@bot.command(name="perfil")
+async def perfil(
+    ctx: commands.Context,
+    usuario: discord.Member | discord.User | None = None,
+) -> None:
+    """Muestra el perfil consolidado que Ultron aprendió sobre un usuario."""
+    target = usuario or ctx.author
+    profiles = await asyncio.to_thread(database.get_user_profiles, [target.id])
+    prof = profiles.get(target.id)
+    if not prof:
+        await ctx.send(
+            f"Todavía no tengo perfil consolidado de **{target.display_name}**. "
+            "Usa `!actualizar_perfiles` cuando tenga al menos 5 mensajes guardados."
+        )
+        return
+
+    msg = (
+        f"**Perfil aprendido de {target.display_name}** (`{prof['message_count']}` msgs):\n"
+        f"- **Personalidad:** {prof['personality_summary']}\n"
+        f"- **Cómo habla:** {prof.get('communication_style') or 'N/A'}\n"
+        f"- **Dinámica con Ultron:** {prof.get('relationship_with_ultron') or 'N/A'}"
+    )
+    await send_chunked_ctx(ctx, msg)
+
+
+@bot.command(name="actualizar_perfiles")
+async def actualizar_perfiles(ctx: commands.Context) -> None:
+    """Analiza mensajes y consolida perfiles de personalidad de los usuarios del servidor."""
+    status_msg = await ctx.send("Analizando mensajes de todos los miembros activos...")
+    async with ctx.channel.typing():
+        count = await bot.evolution.refresh_user_profiles(max_users=12)
+    await status_msg.edit(content=f"Listo: actualizados `{count}` perfiles de usuarios.")
+
+
+@bot.command(name="exportar_dataset")
+async def exportar_dataset(ctx: commands.Context) -> None:
+    """Exporta conversaciones y enseñanzas del servidor a JSONL ChatML para fine-tuning."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    path_str, count = await asyncio.to_thread(
+        bot.evolution.export_training_dataset, guild_id
+    )
+    await ctx.send(
+        f"Dataset exportado con `{count}` ejemplos de entrenamiento ChatML en `{path_str}`."
+    )
+
+
+@bot.command(name="ayuda")
+async def ayuda(ctx: commands.Context) -> None:
+    """Muestra la guía completa de comandos de Ultron."""
+    guide = (
+        "**Comandos de Ultron AI**\n\n"
+        "**Sin comandos ni `@` (habla natural — todo funciona sin `!`):**\n"
+        "- `ultron ...` — Habla con él en cualquier canal\n"
+        "- `ultron entra al canal de voz` / `ultron sal de voz` / `ultron quién está en voz`\n"
+        "- `ultron entrena mi voz` / `ultron entrena la voz de @persona` — Entra a llamada y te guía 5 frases para clonar tu voz\n"
+        "- `ultron usa la voz de @persona` / `ultron usa tu voz normal` / `ultron qué voces tienes` / `ultron borra mi voz`\n"
+        "- `ultron en voz solo escucha` / `ultron en voz responde siempre` / `ultron en voz responde cuando te llamen`\n"
+        "- `ultron qué están jugando` / `ultron cada cuánto juega @persona` / `ultron ver estados`\n"
+        "- `ultron dibuja ...` / `ultron busca ...` / `ultron qué ves aquí` / `ultron aprende este canal`\n"
+        "- `no hables` / `solo lee` — Pasa a solo lectura con 🤐; `ultron ya puedes hablar` lo despierta\n\n"
+        "**Autonomía y comportamiento:**\n"
+        "- `!autonomo [on|off]` — Enciende/apaga modo espontáneo + proactivo en este canal (sin argumentos muestra el estado)\n"
+        "- `!modo <siempre|espontaneo|escucha|off>` — Cambia cómo participa en este canal\n"
+        "- `!frecuencia <pct> [min_msgs] [min_segs]` — Ajusta probabilidad (ej: `!frecuencia 35 4 120`)\n"
+        "- `!proactivo <on|off> [minutos_silencio]` — Activa/apaga que reviva el chat si hay silencio\n"
+        "- `!horario <hora_inicio> <hora_fin>` — Horario permitido para mensajes proactivos (ej: `!horario 9 2`)\n"
+        "- `!activar_canal` / `!desactivar_canal` — Atajo rápido para modo `siempre` u `off`\n"
+        "- `!callate` / `!habla` — Pasa a solo lectura (`listen`, o escribe `no hables` / `solo lee`) o vuelve a hablar (`ultron ya puedes hablar`)\n"
+        "- `!estado` — Config del canal y métricas de memoria en PostgreSQL\n\n"
+        "**Memoria histórica (lectura y ordenamiento de ideas):**\n"
+        "- `!aprender_canal [limite]` — Lee el historial de este canal, lo guarda y lo ordena en episodios + embeddings + lore\n"
+        "- `!aprender_servidor [limite_por_canal]` — Lee y ordena todos los canales de texto del servidor\n"
+        "- `!detener_aprendizaje` — Detiene limpiamente el aprendizaje en curso guardando todo el avance\n"
+        "- `!resumen` — Muestra el perfil panorámico y últimos episodios del canal\n"
+        "- `!buscar_memoria <consulta>` — Busca en episodios y lore con RAG híbrido\n"
+        "- `!lore` / `!agregar_lore Título | Descripción` / `!olvidar_lore <id>` — Gestiona chistes internos y tradiciones\n\n"
+        "**Visión, imágenes e internet:**\n"
+        "- `!ver [pregunta]` — Analiza imágenes adjuntas o respondidas (también funciona automático al mandar fotos)\n"
+        "- `!imagina <prompt>` — Genera una imagen local en RTX 5060 Ti (`!generar`, `!dibuja`, o pídeselo hablando)\n"
+        "- `!buscar <consulta>` / `!leer_web <url>` — Búsqueda web y lectura de páginas en tiempo real\n\n"
+        "**Personalidad evolutiva y entrenamiento colaborativo:**\n"
+        "- `!evolucion` / `!evolucionar` — Ver pensamientos propios, ánimo y evolución de `bot_config`\n"
+        "- `!auto_evolucion <on|off> [mensajes]` / `!revertir_personalidad <version>`\n"
+        "- `!ensena situación | respuesta` / `!corregir <cómo responder>` — Todo el server puede entrenarlo\n"
+        "- `!entrenamientos` / `!borrar_entrenamiento <id>` / `!escuchar_servidor [on|off]`\n"
+        "- `!perfil [@usuario]` / `!actualizar_perfiles` / `!exportar_dataset`\n\n"
+        "**Memoria de usuarios y personalidad:**\n"
+        "- `!recuerda [@usuario] <dato>` / `!memoria [@usuario]` / `!olvida <id>`\n"
+        "- `!personalidad <prompt>` / `!ver_personalidad`\n"
+        "- `!reset` — Borra solo los mensajes recientes del canal (mantiene memoria consolidada)"
+    )
+    await send_chunked_ctx(ctx, guide)
+
+
+@bot.event
+async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
+    if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, commands.MissingRequiredArgument):
+        await ctx.send(
+            f"Falta un argumento (`{error.param.name}`). Revisa cómo usar `!{ctx.command.name}` con `!ayuda`."
+        )
+        return
+    if isinstance(error, (commands.BadArgument, commands.UserNotFound, commands.MemberNotFound)):
+        await ctx.send(
+            "Uno de los argumentos no es válido (revisa números, horas o menciones)."
+        )
+        return
+
+    logger.error("Error ejecutando comando !%s: %s", ctx.command, error, exc_info=error)
+    await ctx.send("Algo falló ejecutando ese comando. Revisa la consola del bot.")
+
+
+def main() -> None:
+    load_dotenv()
+    token = os.getenv("DISCORD_TOKEN", "").strip()
+    if not token or token == "PEGA_AQUI_TU_BOT_TOKEN":
+        logger.error(
+            "Falta configurar DISCORD_TOKEN en .env. Pega el token real de tu bot y vuelve a ejecutar start.bat."
+        )
+        raise SystemExit(1)
+
+    try:
+        bot.run(token, log_handler=None)
+    except discord.PrivilegedIntentsRequired:
+        presence_flag = os.getenv("ENABLE_PRESENCE_INTENT", "true").strip().lower()
+        if presence_flag == "false":
+            raise
+        logger.warning(
+            "Discord rechazó Presence Intent porque falta activarlo en Discord Developer Portal "
+            "(Bot -> Privileged Gateway Intents -> Presence Intent). "
+            "Reiniciando temporalmente sin tracking de estados/juegos hasta que lo actives..."
+        )
+        env = os.environ.copy()
+        env["ENABLE_PRESENCE_INTENT"] = "false"
+        raise SystemExit(subprocess.call([sys.executable, __file__], env=env))
+
+
+if __name__ == "__main__":
+    main()

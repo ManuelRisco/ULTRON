@@ -1,0 +1,44 @@
+# Entornos virtuales y cachés de Python
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Secretos y configuración local
+.env
+.env.local
+.env.*.local
+!.env.example
+
+# Archivos generados en ejecución, muestras de voz, datasets y pesos locales
+generated_images/
+training_data/
+voices/
+tmp_audio/
+models/
+.cache/
+*.wav
+*.mp3
+*.ogg
+*.pcm
+*.jsonl
+*.safetensors
+*.pt
+*.pth
+*.bin
+*.onnx
+
+# Logs, sistema operativo e IDE
+*.log
+logs/
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
