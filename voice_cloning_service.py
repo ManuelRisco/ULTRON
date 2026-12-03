@@ -21,6 +21,14 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
+_SPEECH_META_PREFIX_RE = re.compile(
+    r"^(?:\s*(?:"
+    r"\[\s*(?:en\s+voz(?:\s*\([^)]*\))?|ultron|voz(?:\s+de\s+[^\]]+)?)\s*\]\s*:?\s*"
+    r"|\[\s*imagen\s+generada\s*:[^\]]*\]\s*"
+    r"|\[?ultron\]?\s*:\s*"
+    r"))+",
+    re.IGNORECASE,
+)
 _URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 _CUSTOM_EMOJI_RE = re.compile(r"<a?:([a-zA-Z0-9_]+):\d+>")
 _CODE_BLOCK_RE = re.compile(r"```.*?```", re.DOTALL)
@@ -48,8 +56,9 @@ def resolve_ffmpeg_executable() -> str:
 
 
 def clean_text_for_speech(text: str) -> str:
-    """Limpia URLs, bloques de código y markdown antes de sintetizar voz."""
-    txt = _CODE_BLOCK_RE.sub(" ", text or "")
+    """Limpia prefijos de metadatos, URLs, bloques de código y markdown antes de sintetizar voz."""
+    txt = _SPEECH_META_PREFIX_RE.sub("", text or "")
+    txt = _CODE_BLOCK_RE.sub(" ", txt)
     txt = _URL_RE.sub(" ", txt)
     txt = _CUSTOM_EMOJI_RE.sub(r"\1", txt)
     txt = _MARKDOWN_RE.sub("", txt)

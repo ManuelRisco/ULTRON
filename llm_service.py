@@ -16,7 +16,14 @@ load_dotenv()
 
 logger = logging.getLogger(__name__)
 
-_BOT_PREFIX_RE = re.compile(r"^\s*(?:\[?ultron\]?\s*:\s*)+", re.IGNORECASE)
+_BOT_PREFIX_RE = re.compile(
+    r"^(?:\s*(?:"
+    r"\[\s*(?:en\s+voz(?:\s*\([^)]*\))?|ultron|voz(?:\s+de\s+[^\]]+)?)\s*\]\s*:?\s*"
+    r"|\[\s*imagen\s+generada\s*:[^\]]*\]\s*"
+    r"|\[?ultron\]?\s*:\s*"
+    r"))+",
+    re.IGNORECASE,
+)
 _CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 
@@ -212,7 +219,8 @@ class LLMService:
         payload: list[dict[str, str]] = []
         for msg in recent_messages:
             role = msg.get("role", "user")
-            content = (msg.get("content") or "").strip()
+            raw_content = (msg.get("content") or "").strip()
+            content = _BOT_PREFIX_RE.sub("", raw_content).strip() or raw_content
             if not content:
                 continue
             if role == "user":
@@ -328,7 +336,8 @@ class LLMService:
 
         if voice_mode:
             extra_sections.append(
-                "Modo llamada de voz en vivo: responde de forma hablada, natural, ágil y breve (1 a 3 frases), sin emojis ni formato markdown."
+                "Modo llamada de voz en vivo: ve directo al grano y responde de forma hablada, natural y breve (1 a 3 frases). "
+                "NUNCA escribas prefijos ni etiquetas entre corchetes como [En voz], emojis ni formato markdown."
             )
 
         if web_context and web_context.strip():

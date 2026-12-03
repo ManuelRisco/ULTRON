@@ -51,25 +51,32 @@ _VOICE_MODE_WAKE_RE = re.compile(
 )
 
 _VOICE_TRAIN_SELF_RE = re.compile(
-    r"\b(?:entrena(?:r)?|clona(?:r)?|aprende(?:r)?|replica(?:r)?|estudia(?:r)?|graba(?:r)?)\s+(?:mi\s+voz|una\s+voz\s+(?:mia|para\s+mi))\b"
+    r"\b(?:entrena(?:r|s)?|entrenes|clona(?:r|s)?|clones|aprende(?:r|s)?|aprendas|"
+    r"replica(?:r|s)?|repliques|estudia(?:r|s)?|estudies|graba(?:r|s)?|grabes)\s+"
+    r"(?:mi\s+voz|una\s+voz\s+(?:mia|para\s+mi))\b"
 )
 _VOICE_TRAIN_TARGET_RE = re.compile(
-    r"\b(?:entrena(?:r|s)?|clona(?:r|s)?|replica(?:r|s)?|aprende(?:r|s)?)\s+(?:(?:una\s+)?nueva\s+voz\s+(?:de\s+|para\s+)?|(?:la\s+)?voz\s+de\s+|la\s+voz\s+a\s+)(.+)$"
+    r"\b(?:entrena(?:r|s)?|entrenes|clona(?:r|s)?|clones|replica(?:r|s)?|repliques|"
+    r"aprende(?:r|s)?|aprendas|estudia(?:r|s)?|estudies)\s+"
+    r"(?:(?:una\s+)?nueva\s+voz\s+(?:de\s+|para\s+)?|(?:la\s+)?voz\s+de\s+|la\s+voz\s+a\s+)(.+)$"
 )
 _VOICE_TRAIN_GENERIC_RE = re.compile(
     r"\b(?:entrena(?:r|s)?\s+(?:una\s+)?nueva\s+voz|quiero\s+entrenar\s+(?:una\s+)?voz|modo\s+(?:de\s+)?(?:usar|entrenar)\s+(?:la\s+)?voz)\b"
 )
 
 _VOICE_USE_SELF_RE = re.compile(
-    r"\b(?:usa(?:r)?|habla\s+con|imita(?:r)?|ponte|replica(?:r)?)\s+mi\s+voz\b"
+    r"\b(?:usa(?:r|s)?|uses|utiliza(?:r|s)?|utilices|habla(?:r|s)?\s+con|hables\s+con|"
+    r"imita(?:r|s)?|imites|ponte|pongas|replica(?:r|s)?|repliques)\s+mi\s+voz\b"
 )
 _VOICE_USE_TARGET_RE = re.compile(
-    r"\b(?:usa(?:r)?|habla(?:r)?\s+con|ponte|cambia(?:r)?(?:\s+tu\s+voz)?\s+a|imita(?:r)?|pon\s+(?:la\s+)?)\s*(?:la\s+)?voz\s+(?:de\s+|del\s+)(.+)$"
+    r"\b(?:usa(?:r|s)?|uses|utiliza(?:r|s)?|utilices|habla(?:r|s)?\s+con|hables\s+con|"
+    r"ponte|pongas|cambia(?:r|s)?(?:\s+tu\s+voz)?\s+a|cambies(?:\s+tu\s+voz)?\s+a|"
+    r"imita(?:r|s)?|imites|pon(?:gas)?\s+(?:la\s+)?)\s*(?:la\s+)?voz\s+(?:de\s+|del\s+)(.+)$"
 )
 
 _VOICE_LEAVE_RE = re.compile(
-    r"^(?:sal(?:te)?|desconectate|vete|bajate|cuelga)\b.*\b(?:voz|canal(?:\s+de\s+voz)?|llamada|call|vc)\b"
-    r"|^(?:sal(?:te)?|desconectate|cuelga)\s*(?:de\s+(?:aqui|ahi|la\s+llamada|voz))?$"
+    r"^(?:sal(?:te|ta)?|desconectate|vete|bajate|cuelga)\b.*\b(?:voz|canal(?:\s+de\s+voz)?|llamada|call|vc)\b"
+    r"|^(?:sal(?:te|ta)?|desconectate|cuelga)\s*(?:de\s+(?:aqui|ahi|la\s+llamada|voz))?$"
 )
 _VOICE_JOIN_RE = re.compile(
     r"^(?:entra(?:r|te)?|metete|mete(?:r|te)?|ven(?:te)?|conectate|unete|sube(?:te)?|pasa(?:te)?)"
@@ -150,7 +157,12 @@ def _strip_vocatives(text: str) -> str:
 
 def _clean_target_name(raw: str) -> str | None:
     txt = re.sub(r"[?.!,]+$", "", (raw or "").strip())
-    txt = re.sub(r"\s+(?:por\s+favor|porfa|ahora|ya|en\s+voz|por\s+voz)$", "", txt, flags=re.IGNORECASE).strip()
+    txt = re.sub(
+        r"\s+(?:para\s+(?:que\s+)?(?:puedas\s+)?hablar|cuando\s+hables|por\s+favor|porfa|ahora|ya|en\s+voz|por\s+voz)$",
+        "",
+        txt,
+        flags=re.IGNORECASE,
+    ).strip()
     if not txt:
         return None
     norm = normalize_text(txt)

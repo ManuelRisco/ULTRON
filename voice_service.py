@@ -773,7 +773,7 @@ class VoiceManager:
             member.id,
             member.display_name,
             "user",
-            f"[En voz]: {transcript}",
+            transcript,
             None,
         )
 
@@ -851,6 +851,6 @@ class VoiceManager:
                     bot_uid,
                     self.bot.user.display_name if self.bot.user else "Ultron",
                     "assistant",
-                    f"[En voz ({used_voice})]: {reply_text}",
+                    reply_text,
                     None,
                 )
