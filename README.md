@@ -1,6 +1,6 @@
 # ULTRON AI — Discord Bot Local con Memoria Evolutiva, Voz en Vivo y Clonación de Voces
 
-**ULTRON AI** es un bot inteligente y autónomo para Discord que corre **100 % en local** sobre Windows/Python, combinando chat con LLM local vía **Ollama**, red de conocimientos e identidades en **PostgreSQL**, investigación web persistente en tiempo real y presencia completa en **canales de voz** (escucha cifrada **DAVE E2EE**, transcripción local con **Faster-Whisper**, síntesis **Edge-TTS** y clonación guiada de voces del servidor con **XTTS-v2**), además de módulos opcionales y desacoplados de visión (**qwen2.5-vl**) y generación de imágenes (**SDXL-Turbo** en GPU NVIDIA CUDA, deshabilitados por defecto en modo ligero).
+**ULTRON AI** es un bot inteligente y autónomo para Discord que corre **100 % en local** sobre Windows/Python, combinando chat local con `huihui_ai/qwen2.5-vl-abliterated:7b` y embeddings `bge-m3` vía **Ollama**, red de conocimientos e identidades en **PostgreSQL**, investigación web persistente en tiempo real, **Modo Juego** para convivir con videojuegos sin saturar la GPU, y presencia completa en **canales de voz** (escucha cifrada **DAVE E2EE**, transcripción local con **Faster-Whisper**, síntesis **Edge-TTS** y clonación guiada de voces del servidor con **XTTS-v2**), además de módulos opcionales y desacoplados de visión (**qwen2.5-vl**) y generación de imágenes (**SDXL-Turbo** en GPU NVIDIA CUDA, deshabilitados por defecto en modo ligero).
 
 Todo el bot está diseñado para sentirse como **un miembro vivo más del servidor** y controlarse mediante **lenguaje natural en español sin necesidad de usar `!` ni `@`**.
 
@@ -10,7 +10,7 @@ Todo el bot está diseñado para sentirse como **un miembro vivo más del servid
 
 El objetivo de Ultron es ir mucho más allá de un bot tradicional de comandos:
 
-1. **Memoria persistente e incremental (*append-only*)**: recuerda conversaciones, hechos personales, chistes internos y el lore de cada canal. Cuando aprende el historial del servidor, guarda checkpoints por canal para retomar siempre desde donde se quedó; lo que se borre en Discord **nunca** se elimina de su base de datos, y los mensajes nuevos se estudian incrementalmente sin re-procesar todo desde cero.
+1. **Memoria histórica permanente, incremental y privada**: captura inmediatamente cada mensaje antes de esperar bloqueos o visión, sincroniza ediciones (`on_message_edit`), recorre **canales de texto, foros e hilos (`threads`/`forums`)** con checkpoints fiables (`last_fetched_discord_message_id` / `last_consolidated_message_id`) y recuperación automática de trabajos interrumpidos. Lo que se borre en Discord **nunca** se elimina de PostgreSQL, separa hechos confirmados de rumores/contradicciones sin convertir chistes en hechos, y aplica aislamiento estricto por permisos de canal (`allowed_channel_ids`).
 2. **Personalidad viva y evolutiva**: no tiene un carácter estático; reflexiona periódicamente sobre lo que ocurre en el servidor, guarda pensamientos propios y adapta gradualmente su `system_prompt`, ánimo y jerga en `bot_config`.
 3. **Interacción multimodal y en vivo**: lee y comenta imágenes enviadas o respondidas, genera imágenes en local en tu GPU, consulta internet cuando necesita información actual y participa activamente o en silencio según se le pida.
 4. **Presencia real en llamadas de voz y seguimiento de actividad**: entra a canales de voz, habla y escucha en tiempo real, distingue quién habla y quién permanece callado/muteado, registra transmisiones y actividad de juegos de los miembros en PostgreSQL, y cuenta con un modo consensual y guiado dentro de llamada para aprender y replicar la voz de miembros del servidor.
@@ -21,18 +21,18 @@ El objetivo de Ultron es ir mucho más allá de un bot tradicional de comandos:
 
 ### 1. Chat Natural, Seguimiento Inteligente, Autonomía y Silencio
 - **Activación natural sin `!` ni `@`**: basta decir `ultron ...` (o variaciones como `ultrón`, `ultroncito`, `ultro`).
-- **Seguimiento inteligente de conversación (`SMART_FOLLOWUP_ENABLED=true`)**: una vez que hablas con Ultron, mantiene una ventana activa (`SMART_FOLLOWUP_WINDOW_SECONDS=180`) y usa un clasificador contextual rápido junto con filtros de destinatario para detectar si sigues hablando con él o refiriéndote a él **sin necesidad de volver a escribir `"ultron"` ni darle Responder**, manteniéndose callado cuando detecta que los humanos hablan entre sí.
-- **Modos por canal**:
+- **Seguimiento inteligente de conversación (`SMART_FOLLOWUP_ENABLED=true`)**: una vez que hablas con Ultron, mantiene una ventana activa (`SMART_FOLLOWUP_WINDOW_SECONDS=180`) para seguir la charla **sin repetir `"ultron"` ni darle Responder**, usando heurísticas de coste cero y un clasificador contextual selectivo únicamente cuando hace falta (evitando llamadas innecesarias a Ollama por cada mensaje casual y callándose si detecta conversación entre humanos).
+- **Modos por canal (heredados en hilos)**:
   - `always`: responde a todo.
   - `spontaneous` (modo *metiche*): escucha todo e interviene de forma espontánea con probabilidad y cooldown configurables, además de revivir el chat tras minutos de silencio dentro de un horario permitido.
   - `listen`: solo escucha y memoriza sin hablar.
   - `off`: responde solo cuando lo mencionan o responden directamente.
-- **Silencio instantáneo en lenguaje natural**: frases inequívocas como `"no hables"`, `"solo lee"` o `"ultron cállate"` cambian el canal a `listen` reaccionando con `🤐` sin enviar texto (evitando silencios accidentales cuando los usuarios se dicen `"shhh"` o `"cállate"` entre sí); `"ultron ya puedes hablar"`, `"ultron háblame"` o `"ultron responde"` lo vuelven a activar.
+- **Silencio instantáneo en lenguaje natural**: frases inequívocas como `"no hables"`, `"solo lee"` o `"ultron cállate"` cambian el canal a `listen` reaccionando con `🤐` sin enviar texto (evitando silencios accidentales cuando los usuarios se dicen `"shhh"` o `"cállate"` entre sí); `"ultron ya puedes hablar"`, `"ultron háblame"` o `"ultron responde"` lo vuelven a activar sin falsos positivos ante frases como `"ultron háblame de minecraft"`.
 
 ### 2. Memoria Histórica Profunda, Identidades y Red de Conocimientos
-- **Red de conocimientos y enlazador de identidades (`knowledge_graph.py`)**: enlaza apodos y nombres reales (`user_aliases`) y construye un grafo de relaciones (`kg_nodes` / `kg_edges`) para saber quién es quién incluso sin `@`, priorizando hechos `[confirmado]` y relevantes al tema actual sin contradicciones.
-- **Contexto real de `8192` tokens (`ollama_client.py`) y RAG híbrido**: usa los endpoints nativos `/api/chat` y `/api/embed` de Ollama para garantizar `OLLAMA_NUM_CTX=8192` y `CHAT_HISTORY_LIMIT=28` sin truncamientos silenciosos, combinando episodios consolidados, `server_lore`, `web_knowledge`, embeddings `bge-m3` y Full-Text Search en español.
-- **Checkpoints incrementales y control seguro**: guarda `last_fetched_discord_message_id` y `last_consolidated_message_id` en `channel_profiles`; el aprendizaje en segundo plano corre en tandas acotadas (`max_blocks=3`) y cede paso automáticamente al aprendizaje manual.
+- **Red de conocimientos y enlazador de identidades (`knowledge_graph.py`)**: enlaza apodos y nombres reales (`user_aliases` con nivel de confianza y aislamiento por servidor) y construye un grafo de relaciones (`kg_nodes` / `kg_edges`) para saber quién es quién incluso sin `@`, distinguiendo `[confirmado]` de `[sin confirmar]` y respetando contradicciones/negaciones sin resucitar aristas desactivadas.
+- **Contexto real de `8192` tokens (`ollama_client.py`) y RAG híbrido completo**: usa los endpoints nativos `/api/chat` y `/api/embed` de Ollama con presupuesto explícito por secciones, uniendo episodios consolidados, mensajes originales históricos (Full-Text Search en español + ventanas temporales + conversaciones entre dos usuarios), `server_lore`, `web_knowledge` y embeddings `bge-m3` con bloqueo anti-inyección para datos históricos/web.
+- **Checkpoints incrementales, hilos/foros y privacidad por canal**: lee historial por bloques acotados (en lotes de 400 mensajes para no inflar la RAM), incluye hilos activos/archivados y foros (`ForumChannel`), recupera trabajos interrumpidos al reiniciar y filtra toda recuperación RAG/hechos/grafo según los canales visibles para el usuario que pregunta (`allowed_channel_ids`).
 - **Entrenamiento por toda la comunidad**: cualquier usuario puede enseñarle cómo responder (`"ultron cuando te digan ... responde ..."`, `!ensena`, `!corregir`), consultar perfiles generados de miembros (`user_profiles`) y exportar conversaciones a ChatML `.jsonl` para fine-tuning.
 
 ### 3. Visión Local, Generación de Imágenes e Internet en Tiempo Real
@@ -58,12 +58,12 @@ El objetivo de Ultron es ir mucho más allá de un bot tradicional de comandos:
 
 | Archivo / Ruta | Responsabilidad |
 | :--- | :--- |
-| [bot.py](bot.py) | Punto de entrada Discord, eventos (`on_message`, `on_presence_update`, `on_voice_state_update`), loops proactivos/evolutivos, enrutador natural y comandos `!` de respaldo |
-| [intent_router.py](intent_router.py) | Detector de intenciones en español sin `!` ni `@` (voz, clonación, juegos/estados, memoria y administración) |
-| [llm_service.py](llm_service.py) | Orquestación de prompts a Ollama (`/api/chat` con `num_ctx=8192`), grafo de entidades, RAG, datos en vivo e internet |
-| [knowledge_graph.py](knowledge_graph.py) | Enlazador de identidades (*quién es quién*, apodos) y motor ligero de red de conocimientos |
-| [ollama_client.py](ollama_client.py) | Cliente HTTP nativo para Ollama (`/api/chat` y `/api/embed`) con control exacto de `num_ctx` y `keep_alive` |
-| [memory_service.py](memory_service.py) | Ingesta incremental por canal, consolidación en episodios, embeddings `bge-m3` y búsqueda híbrida |
+| [bot.py](bot.py) | Punto de entrada Discord, captura inmediata (`on_message` / `on_message_edit`), Modo Juego, loops proactivos/evolutivos, enrutador natural y comandos `!` |
+| [intent_router.py](intent_router.py) | Detector de intenciones en español sin `!` ni `@` (voz, clonación, Modo Juego, juegos/estados, memoria y administración) |
+| [llm_service.py](llm_service.py) | Orquestación de prompts a Ollama (`/api/chat` con presupuesto `8192` tokens y aislamiento anti-inyección), grafo de entidades, RAG, datos en vivo e internet |
+| [knowledge_graph.py](knowledge_graph.py) | Enlazador de identidades (*quién es quién*, apodos) y grafo relacional aislado por servidor y permisos de canal |
+| [ollama_client.py](ollama_client.py) | Cliente HTTP nativo para `/api/chat`, `/api/embed` y `/api/ps` con cola prioritaria (`INTERACTIVE > HELPER > BACKGROUND`), Modo Juego y descarga segura de VRAM |
+| [memory_service.py](memory_service.py) | Ingesta incremental de canales/hilos/foros, consolidación en lotes acotados, embeddings `bge-m3`, búsqueda temporal/FTS en mensajes originales y RAG híbrido |
 | [evolution_service.py](evolution_service.py) | Pensamientos autónomos, evolución gradual de `bot_config`, perfiles de usuarios y exportación ChatML |
 | [presence_service.py](presence_service.py) | Seguimiento automático de estados, juegos/apps, frecuencia y actividad en canales de voz |
 | [voice_service.py](voice_service.py) | `UltronVoiceClient` (descifrado RTP + DAVE + Opus), cola TTS y flujo guiado de entrenamiento de voz |
@@ -95,13 +95,12 @@ El objetivo de Ultron es ir mucho más allá de un bot tradicional de comandos:
 - **GPU NVIDIA con CUDA** (probado en RTX 5060 Ti 16 GB VRAM con PyTorch `+cu130`)
 - FFmpeg se resuelve desde `PATH` o automáticamente mediante `imageio-ffmpeg`.
 
-### 2. Modelos de Ollama Recomendados
+### 2. Modelos de Ollama Utilizados
 ```bash
-ollama pull huihui_ai/qwen2.5-abliterate:14b
-ollama pull bge-m3
 ollama pull huihui_ai/qwen2.5-vl-abliterated:7b
+ollama pull bge-m3
 ```
-*(Los modelos `stabilityai/sdxl-turbo`, `faster-whisper` y `XTTS-v2` se descargan automáticamente en el primer uso).*
+*(Se utiliza `huihui_ai/qwen2.5-vl-abliterated:7b` como modelo conversacional principal y de visión opcional conservando su comportamiento original, y `bge-m3` exclusivamente para embeddings semánticos. `stabilityai/sdxl-turbo`, `faster-whisper` y `XTTS-v2` se descargan automáticamente al usarse).*
 
 ### 3. Configuración en Discord Developer Portal
 1. Crea una aplicación y su **Bot** en Discord Developer Portal.
@@ -122,7 +121,7 @@ pip install -r requirements.txt
    ```powershell
    Copy-Item .env.example .env
    ```
-3. Inicia Ollama y ejecuta [start.bat](start.bat).
+3. **Importante en Windows**: si ya tenías la app de Ollama abierta en la bandeja del sistema, ciérrala antes de ejecutar [start.bat](start.bat) para que el servidor inicie con las optimizaciones de GPU (`OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, `OLLAMA_MAX_LOADED_MODELS=2`, `OLLAMA_NUM_PARALLEL=1`). Luego ejecuta [start.bat](start.bat).
 
 ---
 
@@ -144,20 +143,27 @@ Puedes hablarle directamente tanto en texto como dentro de una llamada de voz:
   - `"ultron <apodo> es @persona"` / `"ultron a @persona le dicen <apodo>"` / `"ultron mi nombre real es ..."`
   - `"ultron quién es <nombre>"` / `"ultron muestra tu red de conocimientos"`
   - `"ultron <dato>, no lo olvides"` / `"ultron recuerda que ..."`
+- **Modo Juego y separación de 3 procesos GPU**:
+  - `"ultron modo juego"` / `"ultron desactiva el modo juego"` / `"ultron estas en modo juego?"`
+  - Con `!modo_juego [on|off|throttle|defer|normal|auto on|auto off|estado]` (alias `!gaming`) puedes controlar el Modo Juego o habilitar detección automática (`GAMING_HOST_USER_ID` en `.env`) sin apagar voz, memoria, presencia ni seguimiento.
 - **Web, imágenes, aprendizaje y control**:
   - `"ultron busca últimas noticias de ..."` / `"ultron qué aprendiste de internet"`
   - *(Opcional activando `IMAGE_GEN_ENABLED=true` o `VISION_ENABLED=true` en `.env`)*: `"ultron dibuja un dragón neón"` / envía o responde a una imagen con `"ultron qué ves aquí"`
-  - `"ultron aprende este canal"` / `"ultron aprende el servidor"` / `"ultron deten el aprendizaje"`
+  - `"ultron aprende este canal"` / `"ultron aprende el servidor"` / `"ultron deten el aprendizaje"` *(el aprendizaje de canal/servidor ahora también recorre hilos activos, archivados y foros)*
   - `"ultron escucha todo el servidor"` / `"ultron resumen del canal"`
   - `"no hables"` o `"solo lee"` → silencia con `🤐`; `"ultron ya puedes hablar"`, `"ultron háblame"` o `"ultron responde"` → reactiva el habla
 
-*(Los comandos clásicos con `!` como `!ayuda`, `!estado`, `!aprender_canal`, `!autonomo`, `!buscar`, `!leer_web`, `!conocimiento`, `!olvidar_web`, `!alias`, `!quien_es`, `!red`, `!ensena`, `!evolucion`, etc., también siguen disponibles como respaldo opcional).*
+*(Los comandos clásicos con `!` como `!ayuda`, `!estado`, `!modo_juego`, `!aprender_canal`, `!autonomo`, `!buscar`, `!leer_web`, `!conocimiento`, `!olvidar_web`, `!alias`, `!quien_es`, `!red`, `!ensena`, `!evolucion`, etc., también siguen disponibles; los comandos globales o destructivos requieren permiso `Manage Server`).*
 
 ---
 
-## Gestión de Recursos y Privacidad
+## Gestión de Recursos, Modo Juego y Privacidad
 
-- **Control de RAM, VRAM y modo ligero**:
-  - Por defecto, visión (`VISION_ENABLED=false`) y generación de imágenes (`IMAGE_GEN_ENABLED=false`) quedan deshabilitadas, mientras voz (`VOICE_ENABLED=true`) usa carga perezosa (*lazy*) de `torch`, `scipy` y `soundfile` y caché de mensajes acotada (`max_messages=250`), manteniendo Python cerca de ~100–130 MB en reposo.
-  - `faster-whisper` se descarga de RAM al salir del canal de voz o tras inactividad (`WHISPER_IDLE_UNLOAD_SECONDS=240`), `XTTS-v2` tras `XTTS_IDLE_UNLOAD_SECONDS=180`, `bge-m3` usa `OLLAMA_EMBED_KEEP_ALIVE=90s` y el LLM `OLLAMA_CHAT_KEEP_ALIVE=3m` con `OLLAMA_FLASH_ATTENTION=1` y `OLLAMA_KV_CACHE_TYPE=q8_0` configurados en [start.bat](start.bat).
-- **Consentimiento y seguridad**: `.env`, muestras de audio (`voices/`), audios temporales (`tmp_audio/`), imágenes generadas (`generated_images/`) y datasets (`training_data/`) están excluidos en [.gitignore](.gitignore). El entrenamiento de voz ajena exige confirmación explícita del usuario dueño de la voz y cualquiera puede eliminar su perfil cuando quiera.
+- **Cola prioritaria, separación de 3 procesos y bajo impacto (BGE-M3 + Qwen)**:
+  - **Proceso 1 (Captura PostgreSQL + Presencia + Voz + Seguimiento)**: permanece siempre activo sin desactivar funciones ni perder mensajes.
+  - **Proceso 2 (`bge-m3` + RAG + Consolidación/Memoria)**: usa prioridad configurable (`OLLAMA_RAG_PRIORITY=1` / `OLLAMA_MEMORY_BG_PRIORITY=2`), contexto reducido en Modo Juego (`OLLAMA_GAMING_EMBED_NUM_CTX=1024` vs `2048`), `keep_alive=15s`, cooldown configurable entre bloques/embeddings y liberación de VRAM de `bge-m3` al concluir. Política configurable con `!modo_juego throttle` (activo a baja prioridad, por defecto), `defer` o `normal`.
+  - **Proceso 3 (`huihui_ai/qwen2.5-vl-abliterated:7b`)**: prioridad interactiva (`OLLAMA_CHAT_PRIORITY=0`), `OLLAMA_MAX_CONCURRENCY=1`, preempción sobre tareas en segundo plano, límite de salida ajustable bajo Modo Juego (`OLLAMA_GAMING_MAX_TOKENS=512`), `keep_alive=45s` y descarga inmediata al activar Modo Juego (`unload_all_models`).
+  - Visión (`VISION_ENABLED=false`) e imágenes (`IMAGE_GEN_ENABLED=false`) quedan deshabilitadas por defecto; Python lee consolidaciones históricas en lotes acotados (`400` mensajes por chunk).
+- **Privacidad estricta, consentimiento y respaldos**:
+  - Toda recuperación RAG (`memory_episodes`, `server_lore`, `messages`), recuerdos (`user_facts`) y grafo (`kg_edges`) filtra por los canales visibles para el interlocutor (`allowed_channel_ids`), evitando filtraciones de canales privados hacia canales públicos.
+  - `.env`, respaldos (`backups/`), muestras de audio (`voices/`), audios temporales (`tmp_audio/`), imágenes generadas (`generated_images/`) y datasets (`training_data/`) están excluidos en [.gitignore](.gitignore). El entrenamiento de voz ajena exige confirmación explícita del usuario dueño de la voz y cualquiera puede eliminar su perfil cuando quiera.

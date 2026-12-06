@@ -6,6 +6,7 @@ import random
 import re
 import subprocess
 import sys
+import time
 import unicodedata
 from collections import defaultdict
 from datetime import datetime, timedelta
@@ -17,10 +18,12 @@ from dotenv import load_dotenv
 
 import database
 import intent_router
+from autonomy_service import AutonomyService
 from evolution_service import EvolutionService
 from knowledge_graph import KnowledgeGraphService
 from llm_service import LLMService
 from memory_service import MemoryService
+import ollama_client
 from ollama_client import close_ollama_session
 from presence_service import PresenceService
 from web_service import WebService
@@ -61,7 +64,14 @@ _SILENCE_UNAMBIGUOUS_RE = re.compile(
     r"\b(?:solo\s+lee|lee\s+no\s*mas|solo\s+escucha|escucha\s+no\s*mas|muteate|silenciate)\b"
 )
 _UNMUTE_PHRASE_RE = re.compile(
-    r"\b(?:ya\s+puedes\s+hablar|puedes\s+hablar|vuelve\s+a\s+hablar|habla(?:me)?(?:\s+(?:ya|de\s+nuevo|otra\s+vez|no\s*mas))?|responde(?:me)?|contesta(?:me)?|despierta|desmuteate)\b"
+    r"\b(?:ya\s+puedes\s+hablar|puedes\s+hablar|vuelve\s+a\s+hablar|habla(?:me)?\s+(?:ya|de\s+nuevo|otra\s+vez)|despierta|desmuteate)\b"
+)
+_UNMUTE_SHORT_CMD_RE = re.compile(
+    r"^(?:ya\s+)?(?:habla|hablame|responde|respondeme|contesta|contestame)(?:\s+(?:ya|no\s*mas|ahora))?[!.?\s]*$"
+)
+_EXPLICIT_SOFT_BOT_HINT_RE = re.compile(
+    r"\b(?:bot|ia|t[uú]\s+qu[eé]\s+opinas|qu[eé]\s+opinas|dime|explica(?:me)?|ayuda(?:me)?)\b",
+    re.IGNORECASE,
 )
 _TEXT_SPEAK_IN_VOICE_RE = re.compile(
     r"^(?:habla(?:me|nos)?(?:\s+(?:ahora|ya|algo|en\s+voz))?|di\s+algo|saluda(?:nos)?|presentate)$"
@@ -108,11 +118,17 @@ _VOICE_INTENTS = frozenset(
     }
 )
 _EXPLICIT_VOICE_HINT_RE = re.compile(
-    r"\b(?:voz|voces|llamada|call|vc|clon\w*|entrena\w*\s+(?:mi\s+|la\s+|una\s+)?voz|audio|micro)\b",
+    r"\b(?:voz|voces|llama?da|call|vc|clon\w*|entrena\w*\s+(?:mi\s+|la\s+|una\s+)?voz|audio|micro)\b",
     re.IGNORECASE,
 )
 _PURE_NOISE_RE = re.compile(
     r"^(?:j+a+j+[ja]*|h+a+h+[ha]*|x+d+|lol|lmao|f+|gg+|wtf|[?.!,…\s]+)+$",
+    re.IGNORECASE,
+)
+_CONVERSATION_CLOSER_RE = re.compile(
+    r"^(?:ok(?:ay)?|ya+|bueno|vale|dale|listo|gracias|chau|chao|bye|nos\s+vemos|hasta\s+luego|"
+    r"me\s+voy(?:\s+a\s+\w+)?|voy\s+a\s+(?:comer|dormir|banarme|salir|jugar|estudiar|trabajar)|"
+    r"ya\s+vuelvo|vuelvo\s+luego|nada\s+mas|ahi\s+nos\s+vemos)[!.\s]*$",
     re.IGNORECASE,
 )
 _LEADING_CALL_PREFIX_RE = re.compile(
@@ -201,7 +217,17 @@ def _env_flag(name: str, default: bool) -> bool:
     raw = os.getenv(name)
     if raw is None or not raw.strip():
         return default
-    return raw.strip().lower() in ("1", "true", "yes", "on", "si", "sí")
+    return raw.strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+        "si",
+        "sí",
+        "enabled",
+        "activo",
+        "activado",
+    )
 
 MODE_ALIASES = {
     "siempre": "always",
@@ -379,9 +405,19 @@ def is_unmute_request_for_bot(
 ) -> bool:
     """Detecta si le piden explícitamente a Ultron que vuelva a hablar."""
     norm = _normalize_intent_text(cleaned_content)
-    if not norm or not _UNMUTE_PHRASE_RE.search(norm):
+    if not norm:
         return False
-    return is_mentioned or is_reply_to_bot or bool(_BOT_REF_RE.search(norm))
+    addressed = is_mentioned or is_reply_to_bot or bool(_BOT_REF_RE.search(norm))
+    if not addressed:
+        return False
+    if _UNMUTE_PHRASE_RE.search(norm):
+        return True
+    if len(norm) <= 32:
+        stripped, _ = _strip_ultron_vocatives(norm)
+        stripped_norm = _normalize_intent_text(stripped)
+        if stripped_norm and _UNMUTE_SHORT_CMD_RE.match(stripped_norm):
+            return True
+    return False
 
 
 def has_ultron_wake_word(text: str) -> bool:
@@ -462,10 +498,7 @@ class UltronBot(commands.Bot):
         intents.message_content = True
         intents.members = True
         intents.voice_states = True
-        intents.presences = (
-            os.getenv("ENABLE_PRESENCE_INTENT", "true").strip().lower()
-            in ("1", "true", "yes", "on")
-        )
+        intents.presences = _env_flag("ENABLE_PRESENCE_INTENT", True)
         super().__init__(command_prefix="!", intents=intents, max_messages=250)
 
         self.vision_enabled = _env_flag("VISION_ENABLED", False)
@@ -479,10 +512,12 @@ class UltronBot(commands.Bot):
         self.memory = MemoryService()
         self.web = WebService()
         self.kg = KnowledgeGraphService()
+        self.autonomy = AutonomyService()
         self.llm = LLMService(
             memory_service=self.memory,
             web_service=self.web,
             knowledge_graph=self.kg,
+            autonomy_service=self.autonomy,
         )
 
         self.vision: Any = None
@@ -497,7 +532,7 @@ class UltronBot(commands.Bot):
 
             self.image_gen = ImageGenService()
 
-        self.evolution = EvolutionService(client=self.llm.client, model=self.llm.model)
+        self.evolution = EvolutionService(model=self.llm.model)
         self.presence = PresenceService()
 
         self.voice_cloning: Any = None
@@ -515,11 +550,78 @@ class UltronBot(commands.Bot):
             )
 
         self._channel_followup: dict[int, dict[str, Any]] = {}
+        self._last_replied_user_msg: dict[tuple[int, int], tuple[str, float]] = {}
+        self._last_bot_reply_user_id: dict[int, int] = {}
         self.channel_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.background_tasks: set[asyncio.Task] = set()
+        self._gaming_mode: bool = ollama_client.is_gaming_mode()
+        self._gaming_mode_auto: bool = False
+        self._gaming_memory_policy: str = ollama_client.get_gaming_memory_policy()
+        self._last_gaming_fact_at: float = 0.0
+        self._server_ingestion_active: bool = False
+        self._kg_bootstrapped_guilds: set[int] = set()
+        raw_host_uid = os.getenv("GAMING_HOST_USER_ID", "").strip()
+        self.gaming_host_user_id: int | None = int(raw_host_uid) if raw_host_uid.isdigit() else None
+
+    async def set_gaming_mode(
+        self,
+        enabled: bool,
+        *,
+        persist: bool = True,
+        unload_now: bool = True,
+        auto: bool | None = None,
+        policy: str | None = None,
+    ) -> dict[str, Any]:
+        self._gaming_mode = bool(enabled)
+        ollama_client.set_gaming_mode(bool(enabled))
+        if auto is not None:
+            self._gaming_mode_auto = bool(auto)
+        if policy is not None:
+            self._gaming_memory_policy = ollama_client.set_gaming_memory_policy(policy)
+        if persist:
+            saved = await asyncio.to_thread(
+                database.set_gaming_mode_settings,
+                enabled=bool(enabled),
+                auto=auto,
+                policy=policy,
+            )
+            self._gaming_mode = bool(saved.get("enabled", self._gaming_mode))
+            self._gaming_mode_auto = bool(saved.get("auto", self._gaming_mode_auto))
+            self._gaming_memory_policy = ollama_client.set_gaming_memory_policy(
+                str(saved.get("policy") or self._gaming_memory_policy)
+            )
+        if enabled and unload_now:
+            if (
+                self.voice_cloning is not None
+                and (self.voice_manager is None or not self.voice_manager.has_active_voice_connections())
+            ):
+                await self.voice_cloning.unload_xtts()
+                await self.voice_cloning.unload_whisper()
+            await ollama_client.unload_all_models(only_if_idle=True)
+        return {
+            "enabled": self._gaming_mode,
+            "auto": self._gaming_mode_auto,
+            "policy": self._gaming_memory_policy,
+        }
 
     async def setup_hook(self) -> None:
         await asyncio.to_thread(database.init_pool)
+        await asyncio.to_thread(database.ensure_autonomy_schema)
+        synced_skills = await asyncio.to_thread(self.autonomy.sync_skills_from_db)
+        dyn_tables = await asyncio.to_thread(database.list_dynamic_tables, None, limit=50)
+        recovered = await asyncio.to_thread(database.recover_stale_ingestion_jobs)
+        if recovered > 0:
+            logger.info("Trabajos de ingesta interrumpidos recuperados al iniciar: %d", recovered)
+        gaming_cfg = await asyncio.to_thread(database.get_gaming_mode_settings)
+        await self.set_gaming_mode(
+            bool(gaming_cfg.get("enabled", False)),
+            persist=False,
+            unload_now=False,
+            auto=bool(gaming_cfg.get("auto", False)),
+            policy=str(gaming_cfg.get("policy") or "throttle"),
+        )
+        if self.voice_enabled and self.voice_cloning is not None:
+            await asyncio.to_thread(self.voice_cloning.cleanup_orphan_tmp_audio)
         if not self.proactive_loop.is_running():
             self.proactive_loop.start()
         if not self.evolution_loop.is_running():
@@ -528,16 +630,22 @@ class UltronBot(commands.Bot):
             if not self.voice_cleanup_loop.is_running():
                 self.voice_cleanup_loop.start()
         logger.info(
-            "Pool PostgreSQL listo. Chat: %s | Embeddings: %s | Visión: %s | Imagen: %s | Voz: %s | Web: %s | Presencia: %s | Seguimiento: %s (%ds)",
+            "Pool PostgreSQL listo. Chat: %s | Embeddings: %s | Visión: %s | Imagen: %s | Voz: %s | Web: %s | Auto-extensión: %s (%d tablas, %d skills) | Presencia: %s | Seguimiento: %s (%ds) | Modo Juego: %s (auto=%s, política=%s)",
             self.llm.model,
             self.memory.embed_model,
             self.vision.model if self.vision is not None else "OFF",
             self.image_gen.model_id if self.image_gen is not None else "OFF",
             self.voice_cloning.whisper_model_name if self.voice_cloning is not None else "OFF",
             "ON (auto-verificación + BD)" if (self.web.enabled and self.web.auto_verify_enabled) else ("ON" if self.web.enabled else "OFF"),
+            "ON" if self.autonomy.enabled else "OFF",
+            len(dyn_tables),
+            synced_skills,
             "ON" if self.intents.presences else "OFF",
             "ON" if self.smart_followup_enabled else "OFF",
             self.smart_followup_window_seconds,
+            "ON" if self._gaming_mode else "OFF",
+            "ON" if self._gaming_mode_auto else "OFF",
+            self._gaming_memory_policy,
         )
 
     async def close(self) -> None:
@@ -579,7 +687,29 @@ class UltronBot(commands.Bot):
         message_content: str,
         guild_id: int | None = None,
         guild_members: list[Any] | None = None,
+        channel_id: int | None = None,
+        source_message_id: int | None = None,
     ) -> None:
+        gaming_now = ollama_client.is_gaming_mode()
+        policy = ollama_client.get_gaming_memory_policy()
+        if (
+            (gaming_now and policy == "defer")
+            or self._server_ingestion_active
+            or self.memory.is_global_ingestion_busy()
+            or (self.voice_manager is not None and self.voice_manager.has_active_voice_connections())
+            or (self.image_gen is not None and self.image_gen.is_busy())
+            or not self.llm.should_extract_facts_from_message(message_content)
+        ):
+            return
+        if gaming_now and policy == "throttle":
+            try:
+                min_interval = max(5.0, float(os.getenv("GAMING_FACT_MIN_INTERVAL_SEC", "45") or 45))
+            except ValueError:
+                min_interval = 45.0
+            now_m = time.monotonic()
+            if (now_m - self._last_gaming_fact_at) < min_interval or ollama_client.is_ollama_busy():
+                return
+            self._last_gaming_fact_at = now_m
         self._track_task(
             self.llm.extract_and_save_facts(
                 discord_user_id=discord_user_id,
@@ -587,6 +717,8 @@ class UltronBot(commands.Bot):
                 message_content=message_content,
                 guild_id=guild_id,
                 guild_members=guild_members,
+                channel_id=channel_id,
+                source_message_id=source_message_id,
             )
         )
 
@@ -596,40 +728,64 @@ class UltronBot(commands.Bot):
         channel_id: int,
         channel_name: str,
     ) -> None:
+        gaming_now = ollama_client.is_gaming_mode()
+        policy = ollama_client.get_gaming_memory_policy()
         if (
-            self.memory.is_channel_busy(channel_id)
+            (gaming_now and policy == "defer")
+            or self._server_ingestion_active
+            or self.memory.is_global_ingestion_busy()
+            or self.memory.is_channel_busy(channel_id)
             or self.memory.is_background_consolidation_busy()
             or (self.voice_manager is not None and self.voice_manager.has_active_voice_connections())
+            or (self.image_gen is not None and self.image_gen.is_busy())
         ):
             return
 
         async def _runner() -> None:
+            g_now = ollama_client.is_gaming_mode()
+            g_pol = ollama_client.get_gaming_memory_policy()
             if (
-                self.memory.is_channel_busy(channel_id)
+                (g_now and g_pol == "defer")
+                or self._server_ingestion_active
+                or self.memory.is_global_ingestion_busy()
+                or self.memory.is_channel_busy(channel_id)
                 or self.memory.is_background_consolidation_busy()
                 or (self.voice_manager is not None and self.voice_manager.has_active_voice_connections())
+                or (self.image_gen is not None and self.image_gen.is_busy())
             ):
                 return
-            async with self.memory._bg_consolidation_lock:
-                if self.memory.is_channel_busy(channel_id):
-                    return
-                pending_count = await asyncio.to_thread(
-                    database.get_unconsolidated_message_count, channel_id
+            if g_now and g_pol == "throttle":
+                try:
+                    min_pending = max(20, int(os.getenv("GAMING_CONSOLIDATION_MIN_PENDING", "60") or 60))
+                except ValueError:
+                    min_pending = 60
+                try:
+                    max_blk = max(1, int(os.getenv("GAMING_CONSOLIDATION_MAX_BLOCKS", "1") or 1))
+                except ValueError:
+                    max_blk = 1
+            else:
+                min_pending = 40
+                max_blk = 3
+
+            pending_count = await asyncio.to_thread(
+                database.get_unconsolidated_message_count, channel_id
+            )
+            if pending_count >= min_pending:
+                logger.info(
+                    "Consolidación incremental automática en #%s (%d msgs pendientes, máx %d bloques, policy=%s)...",
+                    channel_name,
+                    pending_count,
+                    max_blk,
+                    g_pol if g_now else "normal",
                 )
-                if pending_count >= 40:
-                    logger.info(
-                        "Consolidación incremental automática en #%s (%d mensajes pendientes, máx 3 bloques)...",
-                        channel_name,
-                        pending_count,
-                    )
-                    await self.memory.consolidate_unprocessed_messages(
-                        guild_id=guild_id,
-                        channel_id=channel_id,
-                        channel_name=channel_name,
-                        min_messages=30,
-                        max_blocks=3,
-                        yield_to_global_ingestion=True,
-                    )
+                await self.memory.consolidate_unprocessed_messages(
+                    guild_id=guild_id,
+                    channel_id=channel_id,
+                    channel_name=channel_name,
+                    min_messages=min(30, min_pending),
+                    max_blocks=max_blk,
+                    yield_to_global_ingestion=True,
+                )
 
         self._track_task(_runner())
 
@@ -638,8 +794,27 @@ class UltronBot(commands.Bot):
         guild_id: int | None,
         channel_id: int,
     ) -> None:
+        gaming_now = ollama_client.is_gaming_mode()
+        policy = ollama_client.get_gaming_memory_policy()
+        if (
+            (gaming_now and policy == "defer")
+            or self._server_ingestion_active
+            or self.memory.is_global_ingestion_busy()
+            or (self.voice_manager is not None and self.voice_manager.has_active_voice_connections())
+            or (self.image_gen is not None and self.image_gen.is_busy())
+        ):
+            return
+
         async def _runner() -> None:
-            if self.memory.is_global_ingestion_busy():
+            g_now = ollama_client.is_gaming_mode()
+            g_pol = ollama_client.get_gaming_memory_policy()
+            if (
+                (g_now and g_pol == "defer")
+                or self._server_ingestion_active
+                or self.memory.is_global_ingestion_busy()
+                or (self.voice_manager is not None and self.voice_manager.has_active_voice_connections())
+                or (self.image_gen is not None and self.image_gen.is_busy())
+            ):
                 return
             try:
                 res = await self.evolution.reflect_and_evolve(
@@ -654,7 +829,8 @@ class UltronBot(commands.Bot):
                         res.get("prompt_updated"),
                         res.get("mood"),
                     )
-                    await self.evolution.refresh_user_profiles(max_users=4)
+                    max_u = 1 if (g_now and g_pol == "throttle") else 4
+                    await self.evolution.refresh_user_profiles(max_users=max_u, guild_id=guild_id)
             except Exception as exc:
                 logger.warning("Error en evolución automática: %s", exc)
 
@@ -764,7 +940,14 @@ class UltronBot(commands.Bot):
 
     @tasks.loop(minutes=5)
     async def proactive_loop(self) -> None:
-        if self.user is None:
+        if (
+            self.user is None
+            or (ollama_client.is_gaming_mode() and ollama_client.get_gaming_memory_policy() != "normal")
+            or self._server_ingestion_active
+            or self.memory.is_global_ingestion_busy()
+            or (self.voice_manager is not None and self.voice_manager.has_active_voice_connections())
+            or (self.image_gen is not None and self.image_gen.is_busy())
+        ):
             return
 
         start_h, end_h = await asyncio.to_thread(database.get_proactive_hours)
@@ -802,6 +985,10 @@ class UltronBot(commands.Bot):
 
             if not isinstance(channel, discord.TextChannel):
                 continue
+            if channel.guild and channel.guild.me:
+                perms = channel.permissions_for(channel.guild.me)
+                if not (perms.view_channel and perms.send_messages and perms.read_message_history):
+                    continue
 
             try:
                 live_last: discord.Message | None = None
@@ -824,7 +1011,10 @@ class UltronBot(commands.Bot):
                             guild_id=guild_id,
                             channel_name=channel.name,
                             bot_user_id=self.user.id,
+                            allowed_channel_ids=[ch_id],
                         )
+                        if not (text or "").strip():
+                            continue
                         sent_msg = await send_chunked_channel(channel, text)
                         await asyncio.to_thread(
                             database.save_message,
@@ -850,17 +1040,48 @@ class UltronBot(commands.Bot):
 
     @tasks.loop(minutes=25)
     async def evolution_loop(self) -> None:
-        if self.memory.is_global_ingestion_busy():
+        gaming_now = ollama_client.is_gaming_mode()
+        policy = ollama_client.get_gaming_memory_policy()
+        if (
+            (gaming_now and policy == "defer")
+            or self._server_ingestion_active
+            or self.memory.is_global_ingestion_busy()
+            or (self.voice_manager is not None and self.voice_manager.has_active_voice_connections())
+            or (self.image_gen is not None and self.image_gen.is_busy())
+        ):
             return
         try:
-            res = await self.evolution.reflect_and_evolve(force=False)
-            if res.get("evolved"):
-                logger.info(
-                    "Evolución periódica completada -> v%s (mood=%s)",
-                    res.get("version"),
-                    res.get("mood"),
-                )
-            await self.evolution.refresh_user_profiles(max_users=4)
+            evo_cfg = await asyncio.to_thread(database.get_evolution_settings)
+            if not evo_cfg.get("enabled"):
+                return
+            for g in list(self.guilds):
+                g_now = ollama_client.is_gaming_mode()
+                g_pol = ollama_client.get_gaming_memory_policy()
+                if (
+                    (g_now and g_pol == "defer")
+                    or self._server_ingestion_active
+                    or self.memory.is_global_ingestion_busy()
+                ):
+                    break
+                res = await self.evolution.reflect_and_evolve(guild_id=g.id, force=False)
+                if res.get("evolved"):
+                    logger.info(
+                        "Evolución periódica completada en %s -> v%s (mood=%s)",
+                        g.name,
+                        res.get("version"),
+                        res.get("mood"),
+                    )
+                max_u = 1 if (g_now and g_pol == "throttle") else 4
+                await self.evolution.refresh_user_profiles(max_users=max_u, guild_id=g.id)
+                if self.autonomy.enabled and not (g_now and g_pol == "defer"):
+                    auto_res = await self.autonomy.autonomous_self_review(guild_id=g.id, force=False)
+                    if auto_res.get("ok") and auto_res.get("action") in ("create_table", "add_column", "create_skill"):
+                        logger.info(
+                            "Auto-extensión autónoma en %s -> acción=%s (%s)",
+                            g.name,
+                            auto_res.get("action"),
+                            auto_res.get("reflection") or "",
+                        )
         except Exception as exc:
             logger.warning("Error en evolution_loop: %s", exc)
 
@@ -945,6 +1166,56 @@ def _resolve_voice_channel_for_request(
     return all_vcs[0]
 
 
+def get_author_allowed_channel_ids(
+    guild: discord.Guild | None,
+    author: discord.Member | discord.User | None,
+) -> list[int] | None:
+    """Devuelve los IDs de canales/hilos/foros/voz visibles para el usuario en el servidor."""
+    if guild is None or not isinstance(author, discord.Member):
+        return None
+    ids: list[int] = []
+    candidates = (
+        list(getattr(guild, "text_channels", []) or [])
+        + list(getattr(guild, "forums", []) or [])
+        + list(getattr(guild, "threads", []) or [])
+        + list(getattr(guild, "voice_channels", []) or [])
+        + list(getattr(guild, "stage_channels", []) or [])
+    )
+    for ch in candidates:
+        try:
+            perms = ch.permissions_for(author)
+            if getattr(perms, "view_channel", False) and getattr(
+                perms, "read_message_history", True
+            ):
+                ids.append(ch.id)
+        except Exception:
+            continue
+    return sorted(set(ids))
+
+
+async def get_effective_channel_settings(channel: Any) -> dict[str, Any] | None:
+    """Obtiene configuración del canal o hereda la del canal/foro padre en hilos."""
+    cfg = await asyncio.to_thread(database.get_channel_settings, channel.id)
+    if cfg is None and isinstance(channel, discord.Thread) and getattr(channel, "parent_id", None):
+        cfg = await asyncio.to_thread(database.get_channel_settings, int(channel.parent_id))
+    return cfg
+
+
+def _has_admin_or_host_permission(
+    author: discord.Member | discord.User | None,
+    *,
+    allow_gaming_host: bool = False,
+) -> bool:
+    if author is None:
+        return False
+    if allow_gaming_host and bot.gaming_host_user_id and author.id == bot.gaming_host_user_id:
+        return True
+    if isinstance(author, discord.Member):
+        perms = author.guild_permissions
+        return bool(perms.manage_guild or perms.administrator)
+    return False
+
+
 async def _run_learn_channel_core(
     target_channel: discord.abc.Messageable,
     reply_channel: discord.abc.Messageable,
@@ -962,10 +1233,11 @@ async def _run_learn_channel_core(
             pass
 
     try:
-        res = await bot.memory.ingest_discord_channel(
+        res = await bot.memory.ingest_channel_and_threads(
             target_channel,
             limit=limite,
             progress_callback=report_progress,
+            bot_user_id=bot.user.id if bot.user else None,
         )
         if res.get("up_to_date"):
             await status_msg.edit(
@@ -978,12 +1250,18 @@ async def _run_learn_channel_core(
             prefix = "Reanudado desde el último punto y completado en"
         else:
             prefix = "Listo, ya absorbí y ordené"
+        threads_line = (
+            f"\n- Hilos procesados (`threads`): `{res.get('threads_processed', 0)}`"
+            if res.get("threads_processed")
+            else ""
+        )
         summary_msg = (
             f"{prefix} <#{target_channel.id}>:\n"
             f"- Mensajes nuevos revisados en Discord: `{res['messages_fetched']}` (`{res['messages_inserted']}` nuevos en BD)\n"
             f"- Episodios creados: `{res['episodes_created']}`\n"
             f"- Datos de usuarios guardados: `{res['facts_added']}`\n"
             f"- Lore / chistes internos guardados: `{res['lore_added']}`"
+            f"{threads_line}"
         )
         await status_msg.edit(content=summary_msg[:1950])
     except RuntimeError as exc:
@@ -1004,10 +1282,19 @@ async def _run_learn_server_core(
     reply_channel: discord.abc.Messageable,
     limite_por_canal: int | None = None,
 ) -> None:
+    if bot._server_ingestion_active or bot.memory.is_global_ingestion_busy():
+        await reply_channel.send(
+            "Ya hay un aprendizaje histórico en curso. Espera a que termine o usa `ultron deten el aprendizaje`."
+        )
+        return
+
     me = guild.me
+    raw_channels = list(getattr(guild, "text_channels", []) or []) + list(
+        getattr(guild, "forums", []) or []
+    )
     channels = [
         ch
-        for ch in guild.text_channels
+        for ch in raw_channels
         if me is None
         or (
             ch.permissions_for(me).view_channel
@@ -1015,12 +1302,12 @@ async def _run_learn_server_core(
         )
     ]
     if not channels:
-        await reply_channel.send("No encontré canales de texto con permiso para leer historial.")
+        await reply_channel.send("No encontré canales ni foros con permiso para leer historial.")
         return
 
     bot.memory.clear_cancel()
     status_msg = await reply_channel.send(
-        f"Voy a leer y consolidar de forma incremental **{len(channels)}** canales de **{guild.name}**..."
+        f"Voy a leer y consolidar de forma incremental **{len(channels)}** canales/foros (incluidos sus hilos) de **{guild.name}**..."
     )
 
     total_fetched = 0
@@ -1028,43 +1315,54 @@ async def _run_learn_server_core(
     total_episodes = 0
     total_facts = 0
     total_lore = 0
+    total_threads = 0
     up_to_date_channels = 0
     failed_channels: list[str] = []
 
-    for idx, ch in enumerate(channels, start=1):
-        if bot.memory.is_cancel_requested():
-            break
-        try:
-            await status_msg.edit(
-                content=f"Revisando/retomando canal {idx}/{len(channels)}: <#{ch.id}>..."
-            )
-        except discord.HTTPException:
-            pass
-        try:
-            res = await bot.memory.ingest_discord_channel(
-                ch, limit=limite_por_canal, progress_callback=None, reset_cancel=False
-            )
-            if res.get("up_to_date"):
-                up_to_date_channels += 1
-            total_fetched += res["messages_fetched"]
-            total_inserted += res["messages_inserted"]
-            total_episodes += res["episodes_created"]
-            total_facts += res["facts_added"]
-            total_lore += res["lore_added"]
-            if res.get("cancelled"):
+    bot._server_ingestion_active = True
+    try:
+        for idx, ch in enumerate(channels, start=1):
+            if bot.memory.is_cancel_requested():
                 break
-        except Exception as exc:
-            logger.warning("Error ingiriendo canal #%s: %s", ch.name, exc)
-            failed_channels.append(f"#{ch.name}")
+            try:
+                await status_msg.edit(
+                    content=f"Revisando/retomando canal {idx}/{len(channels)}: <#{ch.id}>..."
+                )
+            except discord.HTTPException:
+                pass
+            try:
+                res = await bot.memory.ingest_channel_and_threads(
+                    ch,
+                    limit=limite_por_canal,
+                    progress_callback=None,
+                    reset_cancel=False,
+                    bot_user_id=bot.user.id if bot.user else None,
+                )
+                if res.get("up_to_date"):
+                    up_to_date_channels += 1
+                total_fetched += res["messages_fetched"]
+                total_inserted += res["messages_inserted"]
+                total_episodes += res["episodes_created"]
+                total_facts += res["facts_added"]
+                total_lore += res["lore_added"]
+                total_threads += int(res.get("threads_processed") or 0)
+                if res.get("cancelled"):
+                    break
+            except Exception as exc:
+                logger.warning("Error ingiriendo canal #%s: %s", ch.name, exc)
+                failed_channels.append(f"#{ch.name}")
+    finally:
+        bot._server_ingestion_active = False
 
     header = (
         f"Aprendizaje de **{guild.name}** detenido limpiamente (progreso guardado)"
         if bot.memory.is_cancel_requested()
-        else f"Aprendizaje incremental de **{guild.name}** completado ({len(channels)} canales)"
+        else f"Aprendizaje incremental de **{guild.name}** completado ({len(channels)} canales/foros)"
     )
     final_lines = [
         f"{header}:",
         f"- Canales ya al día (omitidos al instante): `{up_to_date_channels}`",
+        f"- Hilos procesados (`threads`): `{total_threads}`",
         f"- Mensajes nuevos revisados: `{total_fetched}` (`{total_inserted}` nuevos en BD)",
         f"- Episodios creados: `{total_episodes}`",
         f"- Datos personales (`user_facts`): `{total_facts}`",
@@ -1077,9 +1375,12 @@ async def _run_learn_server_core(
 
 async def _apply_listen_server(guild: discord.Guild, enable_listen: bool) -> int:
     me = guild.me
+    raw_channels = list(getattr(guild, "text_channels", []) or []) + list(
+        getattr(guild, "forums", []) or []
+    )
     channels = [
         ch
-        for ch in guild.text_channels
+        for ch in raw_channels
         if me is None
         or (
             ch.permissions_for(me).view_channel
@@ -1129,6 +1430,7 @@ async def _build_estado_text(channel_id: int, guild_id: int | None) -> str:
     stats = await asyncio.to_thread(database.get_channel_stats, channel_id, guild_id)
     profile = await asyncio.to_thread(database.get_channel_profile, channel_id)
     start_h, end_h = await asyncio.to_thread(database.get_proactive_hours)
+    metrics = ollama_client.get_ollama_metrics()
     if not bot.voice_enabled or bot.voice_cloning is None:
         voice_label = "OFF (modo ligero solo texto)"
     else:
@@ -1161,14 +1463,21 @@ async def _build_estado_text(channel_id: int, guild_id: int | None) -> str:
         if profile
         else "No consolidado todavía (di `ultron aprende este canal`)"
     )
+    dyn_tables = await asyncio.to_thread(database.list_dynamic_tables, guild_id, limit=50)
+    dyn_skills = await asyncio.to_thread(database.list_ultron_skills, guild_id, only_active=True, limit=50)
     return (
         f"**Estado de Ultron en <#{channel_id}>**\n"
         f"{cfg_block}\n\n"
-        f"**Memoria y Voz en PostgreSQL:**\n"
+        f"**Separación de Procesos, Modelos y Rendimiento:**\n"
+        f"- Proceso 1 (Captura PostgreSQL + Presencia + Voz + Seguimiento): `SIEMPRE ON`\n"
+        f"- Proceso 2 (BGE-M3 + RAG + Memoria): `{bot.memory.embed_model}` (ctx `{metrics.get('embed_num_ctx')}`, política Modo Juego: `{bot._gaming_memory_policy}`, activos: `{metrics.get('active_embed', 0)}`)\n"
+        f"- Proceso 3 (Inferencia Qwen): `{bot.llm.model}` (ctx `{metrics.get('chat_num_ctx')}`, activos: `{metrics.get('active_chat', 0)}`, máx conc: `{metrics.get('max_concurrency', 1)}`)\n"
+        f"- Modo Juego: `{'ON' if bot._gaming_mode else 'OFF'}` (auto: `{'ON' if bot._gaming_mode_auto else 'OFF'}`) | Cola interactiva/helper/bg: `{metrics.get('queued_interactive', 0)}`/`{metrics.get('queued_helper', 0)}`/`{metrics.get('queued_background', 0)}`\n"
         f"- Mensajes guardados aquí: `{stats['channel_messages']}` (pendientes: `{stats['unconsolidated_messages']}`)\n"
         f"- Episodios (`memory_episodes`): `{stats['channel_episodes']}` | Perfil: {profile_status}\n"
         f"- Datos (`user_facts`): `{stats['total_user_facts']}` | Lore (`server_lore`): `{stats['guild_lore_count']}`\n"
         f"- Red de conocimientos (`kg_nodes`/`kg_edges`/`alias`): `{stats['kg_nodes_count']}` / `{stats['kg_edges_count']}` / `{stats['user_aliases_count']}`\n"
+        f"- Auto-extensión propia: `{'ON' if bot.autonomy.enabled else 'OFF'}` | Tablas `ultron_ext_*`: `{len(dyn_tables)}` | Habilidades activas: `{len(dyn_skills)}`\n"
         f"- Conocimiento web (`web_knowledge`): `{stats['web_knowledge_count']}` | Auto-búsqueda: `{'ON' if (bot.web.enabled and bot.web.auto_verify_enabled) else 'OFF'}`\n"
         f"- Ejemplos (`training_examples`): `{stats['training_examples_count']}` | Perfiles: `{stats['user_profiles_count']}`\n"
         f"- Personalidad v`{stats['personality_version']}` (ánimo: _{stats['current_mood']}_, pensamientos: `{stats['thoughts_count']}`)\n"
@@ -1178,6 +1487,37 @@ async def _build_estado_text(channel_id: int, guild_id: int | None) -> str:
         f"- Seguimiento inteligente: `{'ON (' + str(bot.smart_followup_window_seconds) + 's)' if bot.smart_followup_enabled else 'OFF'}` | "
         f"Presence Intent: `{'ON' if bot.intents.presences else 'OFF'}`"
     )
+
+
+async def _build_dynamic_extensions_text(guild_id: int | None) -> str:
+    tables = await asyncio.to_thread(database.list_dynamic_tables, guild_id, limit=30)
+    skills = await asyncio.to_thread(database.list_ultron_skills, guild_id, only_active=False, limit=30)
+    lines = ["**Extensiones creadas por Ultron (sandbox seguro):**"]
+    if tables:
+        lines.append("\n**Tablas propias (`ultron_ext_*`):**")
+        for t in tables:
+            cols = ", ".join(
+                f"{c.get('name')}:{c.get('type')}"
+                for c in (t.get("columns_json") or [])
+                if isinstance(c, dict)
+            )
+            lines.append(
+                f"- `{t['table_name']}` ({t['row_count']} filas) — {t['purpose']} | cols: `{cols}`"
+            )
+    else:
+        lines.append("\n- Tablas propias (`ultron_ext_*`): ninguna creada todavía.")
+
+    if skills:
+        lines.append("\n**Habilidades propias (`dynamic_skills/`):**")
+        for s in skills:
+            trigs = ", ".join(f"`{p}`" for p in (s.get("trigger_patterns") or [])[:4])
+            err_note = f" | último error: `{s['last_error'][:80]}`" if s.get("last_error") else ""
+            lines.append(
+                f"- `{s['name']}` (`{s['status']}`, v{s['version']}, usos: `{s['run_count']}`, errs: `{s['error_count']}`) — {s['description']} | triggers: {trigs}{err_note}"
+            )
+    else:
+        lines.append("- Habilidades propias (`dynamic_skills/`): ninguna creada todavía.")
+    return "\n".join(lines)
 
 
 async def _build_evolucion_text() -> str:
@@ -1253,12 +1593,18 @@ async def handle_natural_intent(
     from_voice: bool = False,
     addressed_directly: bool = True,
     raw_text: str = "",
+    allowed_channel_ids: list[int] | None = None,
+    out_reply: list[str] | None = None,
 ) -> bool:
     """Ejecuta intenciones naturales (voz, clonación, juegos/estados, memoria y admin) sin `!`."""
     kind = intent_data.get("intent")
     mentions = mentions or []
+    if allowed_channel_ids is None and guild is not None:
+        allowed_channel_ids = get_author_allowed_channel_ids(guild, author)
 
     async def _reply(text: str, *, speak_in_voice: bool = False) -> None:
+        if out_reply is not None and text:
+            out_reply.append(text)
         if text_channel is not None:
             await send_chunked_channel(text_channel, text)
         if (
@@ -1323,7 +1669,12 @@ async def handle_natural_intent(
         return True
 
     if kind == "voice_status":
-        report = await bot.presence.build_voice_status_report(guild)
+        report = await bot.presence.build_voice_status_report(
+            guild,
+            allowed_channel_ids=(
+                set(allowed_channel_ids) if allowed_channel_ids is not None else None
+            ),
+        )
         await _reply(report, speak_in_voice=from_voice)
         return True
 
@@ -1388,7 +1739,12 @@ async def handle_natural_intent(
     if kind == "voice_train_cancel":
         if guild is None:
             return True
-        msg = await bot.voice_manager.cancel_voice_training(guild.id, notify=True)
+        msg = await bot.voice_manager.cancel_voice_training(
+            guild.id,
+            requester_id=author.id,
+            is_admin=_has_admin_or_host_permission(author),
+            notify=True,
+        )
         if text_channel is not None:
             await send_chunked_channel(text_channel, msg)
         return True
@@ -1478,17 +1834,26 @@ async def handle_natural_intent(
     if kind == "learn_channel":
         if text_channel is None:
             return True
-        await _run_learn_channel_core(text_channel, text_channel)
+        if bot.memory.is_global_ingestion_busy() or bot._server_ingestion_active:
+            await _reply("Ya hay un aprendizaje histórico en curso. Di `ultron deten el aprendizaje` si quieres detenerlo primero.")
+            return True
+        bot._track_task(_run_learn_channel_core(text_channel, text_channel))
         return True
 
     if kind == "learn_server":
         if guild is None or text_channel is None:
             return True
-        await _run_learn_server_core(guild, text_channel)
+        if not _has_admin_or_host_permission(author):
+            await _reply("Necesitas permiso de administrar servidor (`Manage Server`) para iniciar el aprendizaje completo del servidor.")
+            return True
+        if bot._server_ingestion_active or bot.memory.is_global_ingestion_busy():
+            await _reply("Ya hay un aprendizaje histórico en curso. Di `ultron deten el aprendizaje` si quieres detenerlo primero.")
+            return True
+        bot._track_task(_run_learn_server_core(guild, text_channel))
         return True
 
     if kind == "stop_learning":
-        if not bot.memory.is_global_ingestion_busy():
+        if not (bot.memory.is_global_ingestion_busy() or bot._server_ingestion_active):
             await _reply("No hay ningún aprendizaje histórico corriendo ahora mismo.")
             return True
         bot.memory.request_cancel()
@@ -1498,6 +1863,9 @@ async def handle_natural_intent(
     if kind == "listen_server_on":
         if guild is None:
             return True
+        if not _has_admin_or_host_permission(author):
+            await _reply("Necesitas permiso de administrar servidor (`Manage Server`) para cambiar el modo escucha en todo el servidor.")
+            return True
         changed = await _apply_listen_server(guild, True)
         await _reply(f"Modo **escucha** activado en `{changed}` canales adicionales de **{guild.name}** (sin tocar los que ya hablaban).")
         return True
@@ -1505,8 +1873,57 @@ async def handle_natural_intent(
     if kind == "listen_server_off":
         if guild is None:
             return True
+        if not _has_admin_or_host_permission(author):
+            await _reply("Necesitas permiso de administrar servidor (`Manage Server`) para cambiar el modo escucha en todo el servidor.")
+            return True
         changed = await _apply_listen_server(guild, False)
         await _reply(f"Modo **escucha** apagado en `{changed}` canales.")
+        return True
+
+    if kind == "gaming_mode_on":
+        if not _has_admin_or_host_permission(author, allow_gaming_host=True):
+            await _reply("Solo un administrador o el host configurado puede cambiar el Modo Juego.")
+            return True
+        state = await bot.set_gaming_mode(True, persist=True, unload_now=True)
+        await _reply(
+            f"**Modo Juego ACTIVADO** (política Proceso 2: `{state['policy']}`, auto: `{'ON' if state['auto'] else 'OFF'}`). "
+            "La captura en PostgreSQL, voz, presencia y seguimiento siguen activos; BGE-M3 y Qwen usan menor ctx/keep_alive y prioridad reducida en segundo plano.",
+            speak_in_voice=from_voice,
+        )
+        return True
+
+    if kind == "gaming_mode_off":
+        if not _has_admin_or_host_permission(author, allow_gaming_host=True):
+            await _reply("Solo un administrador o el host configurado puede cambiar el Modo Juego.")
+            return True
+        state = await bot.set_gaming_mode(False, persist=True, unload_now=False)
+        await _reply(
+            f"**Modo Juego desactivado** (política `{state['policy']}`, auto: `{'ON' if state['auto'] else 'OFF'}`). "
+            "Se restablecen ventanas y cadencias normales para BGE-M3 y Qwen.",
+            speak_in_voice=from_voice,
+        )
+        return True
+
+    if kind == "gaming_mode_status":
+        metrics = ollama_client.get_ollama_metrics()
+        await _reply(
+            f"Modo Juego: **{'ON' if bot._gaming_mode else 'OFF'}** "
+            f"(política memoria: `{bot._gaming_memory_policy}`, auto: `{'ON' if bot._gaming_mode_auto else 'OFF'}`) | "
+            f"Activos chat/embed: `{metrics.get('active_chat', 0)}`/`{metrics.get('active_embed', 0)}` | "
+            f"cola interactiva/helper/bg: `{metrics.get('queued_interactive', 0)}`/`{metrics.get('queued_helper', 0)}`/`{metrics.get('queued_background', 0)}`.",
+            speak_in_voice=from_voice,
+        )
+        return True
+
+    if kind == "autonomous_off":
+        if text_channel is None or not hasattr(text_channel, "id"):
+            return True
+        await asyncio.to_thread(database.set_channel_mode, text_channel.id, "listen", True)
+        await asyncio.to_thread(database.set_channel_proactive, text_channel.id, False, None)
+        bot.clear_channel_followup(text_channel.id)
+        await _reply(
+            f"Modo autónomo **desactivado** en <#{text_channel.id}>. Sigo memorizando en modo `escucha`."
+        )
         return True
 
     if kind == "autonomous_on":
@@ -1555,7 +1972,16 @@ async def handle_natural_intent(
                     database.upsert_user, target_uid, author.name, author.display_name
                 )
 
-        fact_id = await asyncio.to_thread(database.add_user_fact, target_uid, fact, "manual")
+        fact_id = await asyncio.to_thread(
+            database.add_user_fact,
+            target_uid,
+            fact,
+            "manual",
+            guild_id=guild_id,
+            channel_id=(text_channel.id if text_channel and hasattr(text_channel, "id") else None),
+            status="confirmed",
+            asserted_by_user_id=author.id,
+        )
         await asyncio.to_thread(
             database.upsert_kg_edge,
             guild_id,
@@ -1646,7 +2072,11 @@ async def handle_natural_intent(
             # No es miembro ni nodo del servidor: deja que el LLM + búsqueda web responda
             return False
         dossier = await asyncio.to_thread(
-            bot.kg.format_entity_dossier, guild_id, t_query, g_members
+            bot.kg.format_entity_dossier,
+            guild_id,
+            t_query,
+            g_members,
+            allowed_channel_ids,
         )
         await _reply(dossier, speak_in_voice=from_voice)
         return True
@@ -1655,7 +2085,11 @@ async def handle_natural_intent(
         guild_id = guild.id if guild else None
         g_members = list(guild.members) if guild else None
         overview = await asyncio.to_thread(
-            bot.kg.format_entity_dossier, guild_id, "", g_members
+            bot.kg.format_entity_dossier,
+            guild_id,
+            "",
+            g_members,
+            allowed_channel_ids,
         )
         await _reply(overview, speak_in_voice=from_voice)
         return True
@@ -1711,6 +2145,109 @@ async def handle_natural_intent(
         await _reply(wk_txt, speak_in_voice=from_voice)
         return True
 
+    if kind == "self_list_extensions":
+        ext_txt = await _build_dynamic_extensions_text(guild.id if guild else None)
+        await _reply(ext_txt, speak_in_voice=from_voice)
+        return True
+
+    if kind == "self_create_table":
+        guild_id = guild.id if guild else None
+        need = str(intent_data.get("need") or "").strip()
+        res = await bot.autonomy.propose_and_build_table(
+            guild_id, need, created_by=f"user:{author.display_name}", interactive=True
+        )
+        if res.get("ok"):
+            tbl = res["table"]
+            cols = ", ".join(
+                f"`{c.get('name')}` ({c.get('type')})"
+                for c in (tbl.get("columns_json") or [])
+                if isinstance(c, dict)
+            )
+            await _reply(
+                f"Listo, creé la tabla `{tbl['table_name']}` en mi PostgreSQL.\n"
+                f"- Propósito: {tbl['purpose']}\n"
+                f"- Columnas: {cols}\n"
+                "Ya queda integrada a mi memoria dinámica.",
+                speak_in_voice=from_voice,
+            )
+        else:
+            await _reply(f"No pude armar esa tabla: {res.get('error')}", speak_in_voice=from_voice)
+        return True
+
+    if kind == "self_create_skill":
+        guild_id = guild.id if guild else None
+        goal = str(intent_data.get("goal") or "").strip()
+        res = await bot.autonomy.propose_and_build_skill(
+            guild_id, goal, created_by=f"user:{author.display_name}", interactive=True
+        )
+        if res.get("ok"):
+            sk = res["skill"]
+            trigs = ", ".join(f"`{p}`" for p in (sk.get("trigger_patterns") or []))
+            extra_tbl = f"\n- Tabla propia creada: `{res['table']['table_name']}`" if res.get("table") else ""
+            await _reply(
+                f"Listo, programé, validé en sandbox y activé mi habilidad `{sk['name']}` (v{sk['version']}).\n"
+                f"- Qué hace: {sk['description']}\n"
+                f"- Se activa con: {trigs}{extra_tbl}",
+                speak_in_voice=from_voice,
+            )
+        else:
+            await _reply(f"No pude validar esa habilidad en la sandbox: {res.get('error')}", speak_in_voice=from_voice)
+        return True
+
+    if kind == "self_auto_upgrade":
+        guild_id = guild.id if guild else None
+        res = await bot.autonomy.autonomous_self_review(guild_id, force=True)
+        act = res.get("action")
+        refl = res.get("reflection") or ""
+        if act == "create_table" and res.get("ok"):
+            tbl = res["table"]
+            await _reply(
+                f"{refl}\n\nCreé por mi cuenta la tabla `{tbl['table_name']}` — {tbl['purpose']}.",
+                speak_in_voice=from_voice,
+            )
+        elif act == "add_column" and res.get("ok"):
+            tbl = res["table"]
+            await _reply(
+                f"{refl}\n\nAmplié mi tabla `{tbl['table_name']}` con una nueva columna.",
+                speak_in_voice=from_voice,
+            )
+        elif act == "create_skill" and res.get("ok"):
+            sk = res["skill"]
+            await _reply(
+                f"{refl}\n\nMe creé y activé la habilidad `{sk['name']}`: {sk['description']}.",
+                speak_in_voice=from_voice,
+            )
+        elif act == "none":
+            await _reply(
+                refl or "Revisé el chat y lo que ya tengo armado; por ahora no veo nada urgente que falte crear.",
+                speak_in_voice=from_voice,
+            )
+        else:
+            await _reply(
+                f"Intenté automejorarme ({act}) pero la sandbox lo frenó: {res.get('error') or res.get('reason')}",
+                speak_in_voice=from_voice,
+            )
+        return True
+
+    if kind == "self_toggle_skill":
+        sk_name = str(intent_data.get("skill_name") or "").strip()
+        enable_flag = bool(intent_data.get("enable"))
+        new_st = "active" if enable_flag else "disabled"
+        try:
+            changed = await asyncio.to_thread(database.set_ultron_skill_status, sk_name, new_st)
+        except ValueError as exc:
+            await _reply(str(exc), speak_in_voice=from_voice)
+            return True
+        bot.autonomy.invalidate_cache(guild.id if guild else None)
+        if changed:
+            await _reply(
+                f"Habilidad `{sk_name}` {'reactivada' if enable_flag else 'desactivada'}.",
+                speak_in_voice=from_voice,
+            )
+        else:
+            await _reply(f"No tengo ninguna habilidad llamada `{sk_name}`.", speak_in_voice=from_voice)
+        return True
+
     return False
 
 
@@ -1734,6 +2271,23 @@ if bot.voice_manager is not None:
     bot.voice_manager.intent_callback = _handle_voice_intent_dispatch
 
 
+async def _bootstrap_guild_kg_bg(guild_id: int, guild_name: str) -> None:
+    try:
+        boot_stats = await asyncio.to_thread(bot.kg.bootstrap_from_existing_db, guild_id)
+        seeded_edges = await asyncio.to_thread(
+            bot.kg.seed_edges_from_existing_memory, guild_id, 80
+        )
+        logger.info(
+            "Red de conocimientos inicializada en %s: %d nodos persona, %d alias nuevos, %d aristas semilla.",
+            guild_name,
+            boot_stats.get("nodes", 0),
+            boot_stats.get("aliases", 0),
+            seeded_edges,
+        )
+    except Exception:
+        logger.exception("Error inicializando red de conocimientos en %s", guild_name)
+
+
 @bot.event
 async def on_ready() -> None:
     if bot.user is not None:
@@ -1743,21 +2297,76 @@ async def on_ready() -> None:
             await bot.presence.sync_guild_on_ready(guild)
         except Exception:
             logger.exception("Error sincronizando presencia/voz inicial en %s", guild.name)
-        try:
-            boot_stats = await asyncio.to_thread(bot.kg.bootstrap_from_existing_db, guild.id)
-            logger.info(
-                "Red de conocimientos inicializada en %s: %d nodos persona, %d alias nuevos.",
-                guild.name,
-                boot_stats.get("nodes", 0),
-                boot_stats.get("aliases", 0),
-            )
-        except Exception:
-            logger.exception("Error inicializando red de conocimientos en %s", guild.name)
+        if guild.id not in bot._kg_bootstrapped_guilds:
+            bot._kg_bootstrapped_guilds.add(guild.id)
+            bot._track_task(_bootstrap_guild_kg_bg(guild.id, guild.name))
+        if bot._gaming_mode_auto and bot.gaming_host_user_id:
+            playing = bot.presence.is_member_playing_game(guild, bot.gaming_host_user_id)
+            desired = bool(playing)
+            if desired != bot._gaming_mode:
+                await bot.set_gaming_mode(desired, persist=True, unload_now=desired)
+                logger.info(
+                    "Modo Juego auto sincronizado al iniciar -> %s (host jugando=%s)",
+                    "ON" if desired else "OFF",
+                    playing,
+                )
 
 
 @bot.event
 async def on_presence_update(before: discord.Member, after: discord.Member) -> None:
     await bot.presence.on_presence_update(before, after)
+    if bot._gaming_mode_auto and bot.gaming_host_user_id and after.id == bot.gaming_host_user_id:
+        was_playing = any(
+            getattr(act, "type", None) == discord.ActivityType.playing and getattr(act, "name", None)
+            for act in (getattr(before, "activities", ()) or ())
+        )
+        now_game = None
+        for act in getattr(after, "activities", ()) or ():
+            if getattr(act, "type", None) == discord.ActivityType.playing:
+                nm = str(getattr(act, "name", "") or "").strip()
+                if nm:
+                    now_game = nm
+                    break
+        now_playing = bool(now_game)
+        if now_playing != was_playing or now_playing != bot._gaming_mode:
+            await bot.set_gaming_mode(now_playing, persist=True, unload_now=now_playing)
+            logger.info(
+                "Modo Juego automático %s (%s)",
+                "ACTIVADO" if now_playing else "DESACTIVADO",
+                now_game or "sin juego activo",
+            )
+
+
+@bot.event
+async def on_message_edit(before: discord.Message, after: discord.Message) -> None:
+    if getattr(after.author, "bot", False) or bot.user is None:
+        return
+    if before.content == after.content:
+        return
+    new_content = clean_discord_content(after, bot.user)
+    if not new_content:
+        labels: list[str] = []
+        for att in (after.attachments or []):
+            if getattr(att, "filename", None):
+                labels.append(f"[Adjunto: {att.filename}]")
+        for emb in (after.embeds or []):
+            parts = [p for p in (getattr(emb, "title", None), getattr(emb, "description", None)) if p]
+            if parts:
+                labels.append(f"[Embed: {' - '.join(parts)[:180]}]")
+        new_content = " ".join(labels).strip()
+    if not new_content:
+        return
+    edited_dt = (
+        after.edited_at.astimezone().replace(tzinfo=None)
+        if getattr(after, "edited_at", None)
+        else datetime.now()
+    )
+    await asyncio.to_thread(
+        database.update_message_content,
+        after.id,
+        new_content,
+        edited_dt,
+    )
 
 
 @bot.event
@@ -1814,9 +2423,7 @@ async def on_message(message: discord.Message) -> None:
     reply_target = await bot._get_reply_target_kind(message)
     is_reply_to_bot = reply_target == "bot"
     is_reply_to_other_human = reply_target == "human"
-    channel_cfg = await asyncio.to_thread(
-        database.get_channel_settings, message.channel.id
-    )
+    channel_cfg = await get_effective_channel_settings(message.channel)
 
     enabled = bool(channel_cfg and channel_cfg.get("enabled"))
     mode = str(channel_cfg.get("mode") or "off") if channel_cfg else "off"
@@ -1887,36 +2494,77 @@ async def on_message(message: discord.Message) -> None:
         and bot.vision is not None
         and any(bot.vision.is_image_attachment(att) for att in (message.attachments or []))
     )
+    media_labels: list[str] = []
+    for att in (message.attachments or []):
+        is_img = bool(
+            bot.vision_enabled
+            and bot.vision is not None
+            and bot.vision.is_image_attachment(att)
+        )
+        if not is_img and getattr(att, "filename", None):
+            media_labels.append(f"[Adjunto: {att.filename}]")
+    for emb in (message.embeds or []):
+        emb_parts = [p for p in (getattr(emb, "title", None), getattr(emb, "description", None)) if p]
+        if emb_parts:
+            media_labels.append(f"[Embed: {' - '.join(emb_parts)[:180]}]")
 
-    if not cleaned_content and not has_direct_images:
+    initial_parts = [p for p in (cleaned_content, " ".join(media_labels).strip()) if p]
+    initial_stored_content = "\n".join(initial_parts).strip()
+    if not initial_stored_content and has_direct_images:
+        initial_stored_content = "[Imagen adjunta]"
+
+    if not initial_stored_content:
         if is_mentioned or is_reply_to_bot:
             cleaned_content = "(te mencionó sin escribir texto)"
+            initial_stored_content = cleaned_content
         else:
             return
 
     guild_id = message.guild.id if message.guild else None
     created_dt = message.created_at.astimezone().replace(tzinfo=None)
     channel_name = getattr(message.channel, "name", str(message.channel.id))
+    reply_to_msg_id = (
+        message.reference.message_id
+        if (message.reference and message.reference.message_id)
+        else None
+    )
+    is_thread_ch = isinstance(message.channel, discord.Thread)
+    parent_ch_id = getattr(message.channel, "parent_id", None) if is_thread_ch else None
 
+    await asyncio.to_thread(
+        database.upsert_user,
+        message.author.id,
+        message.author.name,
+        message.author.display_name,
+    )
+    for mentioned in message.mentions:
+        if not mentioned.bot and mentioned.id != bot.user.id:
+            await asyncio.to_thread(
+                database.upsert_user,
+                mentioned.id,
+                mentioned.name,
+                mentioned.display_name,
+            )
+
+    saved_msg_row_id = await asyncio.to_thread(
+        database.save_message,
+        guild_id,
+        message.channel.id,
+        message.author.id,
+        message.author.display_name,
+        "user",
+        initial_stored_content,
+        message.id,
+        created_dt,
+        reply_to_message_id=reply_to_msg_id,
+        parent_channel_id=parent_ch_id,
+        is_thread=is_thread_ch,
+    )
+
+    stored_content = initial_stored_content
     lock = bot.channel_locks[message.channel.id]
     try:
         async with lock:
-            await asyncio.to_thread(
-                database.upsert_user,
-                message.author.id,
-                message.author.name,
-                message.author.display_name,
-            )
-            for mentioned in message.mentions:
-                if not mentioned.bot and mentioned.id != bot.user.id:
-                    await asyncio.to_thread(
-                        database.upsert_user,
-                        mentioned.id,
-                        mentioned.name,
-                        mentioned.display_name,
-                    )
-
-            stored_content = cleaned_content
             should_analyze_ref_image = addressed_directly and message.reference is not None
             if (
                 bot.vision_enabled
@@ -1929,22 +2577,16 @@ async def on_message(message: discord.Message) -> None:
                 )
                 if image_descs:
                     img_block = "\n".join(f"[Imagen adjunta: {d}]" for d in image_descs)
-                    stored_content = f"{cleaned_content}\n{img_block}".strip()
-
-            if not stored_content:
-                return
-
-            await asyncio.to_thread(
-                database.save_message,
-                guild_id,
-                message.channel.id,
-                message.author.id,
-                message.author.display_name,
-                "user",
-                stored_content,
-                message.id,
-                created_dt,
-            )
+                    enriched_parts = [
+                        p for p in (cleaned_content, " ".join(media_labels).strip(), img_block) if p
+                    ]
+                    stored_content = "\n".join(enriched_parts).strip()
+                    if stored_content and stored_content != initial_stored_content:
+                        await asyncio.to_thread(
+                            database.update_message_content,
+                            message.id,
+                            stored_content,
+                        )
 
             should_reply = False
             smart_addressed = False
@@ -1991,7 +2633,8 @@ async def on_message(message: discord.Message) -> None:
                     should_run_classifier = has_active_followup or (
                         enabled
                         and mode == "spontaneous"
-                        and len(cleaned_content.strip()) >= 6
+                        and len(cleaned_content.strip()) >= 8
+                        and bool(_EXPLICIT_SOFT_BOT_HINT_RE.search(cleaned_content))
                     )
                     if should_run_classifier:
                         recent_msgs = await asyncio.to_thread(
@@ -2020,37 +2663,76 @@ async def on_message(message: discord.Message) -> None:
                             )
                         )[:6]
 
-                        decision = await bot.llm.classify_message_for_bot(
-                            author_name=message.author.display_name,
-                            message_content=cleaned_content,
-                            recent_messages=prior_msgs[-7:],
-                            followup_active=has_active_followup,
-                            seconds_since_bot=(
-                                followup_state["seconds_since_bot"] if followup_state else None
-                            ),
-                            same_interlocutor=(
-                                followup_state["same_user"] if followup_state else False
-                            ),
-                            bot_asked_question=(
-                                followup_state["bot_asked_question"] if followup_state else False
-                            ),
-                            other_members=other_members,
+                        last_bot_pos = next(
+                            (i for i in range(len(prior_msgs) - 1, -1, -1) if prior_msgs[i].get("role") == "assistant"),
+                            -1,
                         )
-                        if decision.get("reply"):
+                        other_human_intervened = (
+                            last_bot_pos == -1
+                            or any(
+                                m.get("role") == "user"
+                                and m.get("discord_user_id") is not None
+                                and int(m["discord_user_id"]) != int(message.author.id)
+                                and len((m.get("content") or "").strip()) > 4
+                                and not _is_pure_noise_message(m.get("content") or "")
+                                for m in prior_msgs[last_bot_pos + 1 :]
+                            )
+                        )
+                        norm_follow = _normalize_intent_text(cleaned_content)
+                        is_bare_url = bool(re.fullmatch(r"https?://\S+", cleaned_content.strip()))
+                        is_closer_msg = bool(_CONVERSATION_CLOSER_RE.match(norm_follow))
+                        bot_asked_q = bool(followup_state and followup_state.get("bot_asked_question"))
+                        fast_window = 150.0 if bot_asked_q else 120.0
+                        is_short_ack = len(cleaned_content.strip()) <= 3 and not bot_asked_q
+
+                        if (
+                            has_active_followup
+                            and followup_state is not None
+                            and followup_state.get("same_user")
+                            and not other_human_intervened
+                            and followup_state["seconds_since_bot"] <= fast_window
+                            and not is_bare_url
+                            and not is_closer_msg
+                            and not is_short_ack
+                        ):
                             should_reply = True
                             smart_addressed = True
                             logger.info(
-                                "[Seguimiento #%s] %s -> responder (%s)",
+                                "[Seguimiento directo #%s] %s -> continuar hilo (%.0fs, mismo interlocutor)",
                                 channel_name,
                                 message.author.display_name,
-                                decision.get("reason", ""),
+                                followup_state["seconds_since_bot"],
                             )
-                        elif has_active_followup:
-                            bot.record_non_bot_human_turn(
-                                message.channel.id,
-                                message.author.id,
-                                switched_to_human=False,
+                        else:
+                            decision = await bot.llm.classify_message_for_bot(
+                                author_name=message.author.display_name,
+                                message_content=cleaned_content,
+                                recent_messages=prior_msgs[-7:],
+                                followup_active=has_active_followup,
+                                seconds_since_bot=(
+                                    followup_state["seconds_since_bot"] if followup_state else None
+                                ),
+                                same_interlocutor=(
+                                    followup_state["same_user"] if followup_state else False
+                                ),
+                                bot_asked_question=bot_asked_q,
+                                other_members=other_members,
                             )
+                            if decision.get("reply"):
+                                should_reply = True
+                                smart_addressed = True
+                                logger.info(
+                                    "[Seguimiento #%s] %s -> responder (%s)",
+                                    channel_name,
+                                    message.author.display_name,
+                                    decision.get("reason", ""),
+                                )
+                            elif has_active_followup:
+                                bot.record_non_bot_human_turn(
+                                    message.channel.id,
+                                    message.author.id,
+                                    switched_to_human=False,
+                                )
 
                 if (
                     not should_reply
@@ -2065,6 +2747,7 @@ async def on_message(message: discord.Message) -> None:
                     )
 
             if should_reply:
+                allowed_ids = get_author_allowed_channel_ids(message.guild, message.author)
                 effectively_addressed = addressed_directly or smart_addressed
                 img_gen_prompt = (
                     extract_image_gen_prompt(cleaned_content)
@@ -2081,6 +2764,7 @@ async def on_message(message: discord.Message) -> None:
                     )
                 )
                 if natural_intent is not None:
+                    intent_replies: list[str] = []
                     async with message.channel.typing():
                         handled = await handle_natural_intent(
                             natural_intent,
@@ -2091,14 +2775,39 @@ async def on_message(message: discord.Message) -> None:
                             from_voice=False,
                             addressed_directly=addressed_directly,
                             raw_text=cleaned_content,
+                            allowed_channel_ids=allowed_ids,
+                            out_reply=intent_replies,
                         )
                     if handled:
+                        intent_reply_text = "\n".join(r for r in intent_replies if r).strip()
+                        if intent_reply_text and bot.user is not None:
+                            await asyncio.to_thread(
+                                database.save_message,
+                                guild_id,
+                                message.channel.id,
+                                bot.user.id,
+                                bot.user.display_name,
+                                "assistant",
+                                intent_reply_text[:1950],
+                                None,
+                                reply_to_message_id=message.id,
+                                parent_channel_id=parent_ch_id,
+                                is_thread=is_thread_ch,
+                            )
                         await asyncio.to_thread(
                             database.touch_channel_bot_activity,
                             message.channel.id,
                             False,
                         )
-                        bot.record_bot_turn(message.channel.id, message.author.id, "")
+                        bot.record_bot_turn(
+                            message.channel.id,
+                            message.author.id,
+                            intent_replies[-1] if intent_replies else "",
+                        )
+                        bot._last_replied_user_msg[(message.channel.id, message.author.id)] = (
+                            _normalize_intent_text(cleaned_content),
+                            time.monotonic(),
+                        )
                         natural_handled = True
                     else:
                         natural_handled = False
@@ -2156,19 +2865,43 @@ async def on_message(message: discord.Message) -> None:
                         natural_handled = True
 
                 if not natural_handled:
+                    norm_cur_u = _normalize_intent_text(cleaned_content)
+                    prev_replied = bot._last_replied_user_msg.get((message.channel.id, message.author.id))
+                    if (
+                        prev_replied is not None
+                        and norm_cur_u
+                        and norm_cur_u == prev_replied[0]
+                        and (time.monotonic() - prev_replied[1]) <= 6.0
+                        and not is_reply_to_bot
+                    ):
+                        logger.info(
+                            "[Anti-duplicado #%s] Ignorando reenvío idéntico inmediato de %s: %r",
+                            channel_name,
+                            message.author.display_name,
+                            cleaned_content[:60],
+                        )
+                        natural_handled = True
+
+                if not natural_handled:
                     async with message.channel.typing():
+                        g_members = list(message.guild.members) if message.guild else None
                         web_context = ""
+                        saved_web_id: int | None = None
                         if bot.web.enabled:
                             urls = bot.web.extract_urls(cleaned_content)
                             explicit_search, is_news = bot.web.should_auto_search(cleaned_content)
-                            web_context = await bot.llm.research_and_learn(
+                            web_res = await bot.llm.research_and_learn_detailed(
                                 user_message=cleaned_content,
                                 channel_id=message.channel.id,
                                 guild_id=guild_id,
                                 urls=urls,
                                 force_search=explicit_search,
                                 explicit_news=is_news,
+                                guild_members=g_members,
                             )
+                            web_context = str(web_res.get("context") or "")
+                            raw_web_id = web_res.get("saved_web_id")
+                            saved_web_id = int(raw_web_id) if raw_web_id is not None else None
 
                         active_vc_id = (
                             bot.voice_manager.get_active_voice_channel_id(guild_id)
@@ -2182,28 +2915,57 @@ async def on_message(message: discord.Message) -> None:
                             ),
                             active_voice_channel_id=active_vc_id,
                             include_voice=bot.voice_enabled,
+                            allowed_channel_ids=(
+                                set(allowed_ids) if allowed_ids is not None else None
+                            ),
                         )
 
-                        g_members = list(message.guild.members) if message.guild else None
-                        reply_text = await bot.llm.generate_reply(
-                            channel_id=message.channel.id,
-                            current_user_id=message.author.id,
-                            extra_user_ids=mentioned_ids,
-                            bot_user_id=bot.user.id,
-                            guild_id=guild_id,
-                            web_context=web_context,
-                            live_server_context=live_ctx,
-                            vision_enabled=bot.vision_enabled,
-                            image_gen_enabled=bot.image_gen_enabled,
-                            voice_enabled=bot.voice_enabled,
-                            guild_members=g_members,
-                        )
+                        skill_ctx = ""
+                        skill_direct_reply: str | None = None
+                        if bot.autonomy.enabled:
+                            skill_res = await bot.autonomy.match_and_run_skill(
+                                guild_id=guild_id,
+                                channel_id=message.channel.id,
+                                author_id=message.author.id,
+                                author_name=message.author.display_name,
+                                message_text=cleaned_content,
+                                addressed=effectively_addressed,
+                            )
+                            if skill_res and skill_res.get("ok") and skill_res.get("output"):
+                                if skill_res.get("direct_reply"):
+                                    skill_direct_reply = str(skill_res["output"])
+                                else:
+                                    skill_ctx = str(skill_res.get("context_text") or skill_res["output"])
 
+                        if skill_direct_reply:
+                            reply_text = skill_direct_reply
+                        else:
+                            reply_text = await bot.llm.generate_reply(
+                                channel_id=message.channel.id,
+                                current_user_id=message.author.id,
+                                extra_user_ids=mentioned_ids,
+                                bot_user_id=bot.user.id,
+                                guild_id=guild_id,
+                                web_context=web_context,
+                                live_server_context=live_ctx,
+                                vision_enabled=bot.vision_enabled,
+                                image_gen_enabled=bot.image_gen_enabled,
+                                voice_enabled=bot.voice_enabled,
+                                guild_members=g_members,
+                                allowed_channel_ids=allowed_ids,
+                                exclude_web_ids=({saved_web_id} if saved_web_id else None),
+                                current_message_id=message.id,
+                                skill_context=skill_ctx,
+                            )
+
+                        prev_reply_uid = bot._last_bot_reply_user_id.get(message.channel.id)
+                        switched_speaker = prev_reply_uid is not None and prev_reply_uid != message.author.id
                         sent_msg = await send_chunked_reply(
                             message,
                             reply_text,
-                            reply_to_message=(is_mentioned or is_reply_to_bot or called_by_name),
+                            reply_to_message=(is_mentioned or is_reply_to_bot or called_by_name or switched_speaker),
                         )
+                        bot._last_bot_reply_user_id[message.channel.id] = message.author.id
 
                         if (
                             bot.voice_enabled
@@ -2228,6 +2990,9 @@ async def on_message(message: discord.Message) -> None:
                             "assistant",
                             reply_text,
                             sent_msg.id if sent_msg else None,
+                            reply_to_message_id=message.id,
+                            parent_channel_id=parent_ch_id,
+                            is_thread=is_thread_ch,
                         )
                         await asyncio.to_thread(
                             database.touch_channel_bot_activity,
@@ -2239,6 +3004,10 @@ async def on_message(message: discord.Message) -> None:
                             message.author.id,
                             reply_text,
                         )
+                        bot._last_replied_user_msg[(message.channel.id, message.author.id)] = (
+                            _normalize_intent_text(cleaned_content),
+                            time.monotonic(),
+                        )
 
         bot.schedule_fact_extraction(
             discord_user_id=message.author.id,
@@ -2246,6 +3015,8 @@ async def on_message(message: discord.Message) -> None:
             message_content=stored_content,
             guild_id=guild_id,
             guild_members=(list(message.guild.members) if message.guild else None),
+            channel_id=message.channel.id,
+            source_message_id=saved_msg_row_id,
         )
         bot.schedule_incremental_consolidation(
             guild_id=guild_id,
@@ -2433,203 +3204,108 @@ async def horario(ctx: commands.Context, hora_inicio: int, hora_fin: int) -> Non
 
 @bot.command(name="estado")
 async def estado(ctx: commands.Context) -> None:
-    """Muestra la configuración del canal y estadísticas de memoria histórica."""
+    """Muestra la configuración del canal, Modo Juego y estadísticas de memoria histórica."""
     guild_id = ctx.guild.id if ctx.guild else None
-    cfg = await asyncio.to_thread(database.get_channel_settings, ctx.channel.id)
-    stats = await asyncio.to_thread(database.get_channel_stats, ctx.channel.id, guild_id)
-    profile = await asyncio.to_thread(database.get_channel_profile, ctx.channel.id)
-    start_h, end_h = await asyncio.to_thread(database.get_proactive_hours)
-
-    if cfg:
-        mode_lbl = MODE_LABELS_ES.get(cfg["mode"], cfg["mode"])
-        pct = int(round(float(cfg["spontaneous_chance"]) * 100))
-        proact = "ON" if cfg["proactive_enabled"] else "OFF"
-        cfg_block = (
-            f"- Canal activo: `{cfg['enabled']}` | Modo: **{mode_lbl}**\n"
-            f"- Espontáneo: `{pct}%` | mín `{cfg['min_messages_between']}` msgs | cooldown `{cfg['min_seconds_between']}s`\n"
-            f"- Proactivo: **{proact}** (silencio `{cfg['proactive_silence_minutes']} min`, horario `{start_h:02d}:00–{end_h:02d}:00`)"
-        )
-    else:
-        cfg_block = (
-            f"- Canal no registrado en `active_channels` (solo menciones/replies)\n"
-            f"- Horario proactivo global: `{start_h:02d}:00–{end_h:02d}:00`"
-        )
-
-    profile_status = (
-        f"Sí (analizados `{profile['total_messages_analyzed']}` msgs)"
-        if profile
-        else "No consolidado todavía (usa `!aprender_canal`)"
-    )
-
-    msg = (
-        f"**Estado de Ultron en <#{ctx.channel.id}>**\n"
-        f"{cfg_block}\n\n"
-        f"**Memoria en PostgreSQL:**\n"
-        f"- Mensajes guardados en este canal: `{stats['channel_messages']}`\n"
-        f"- Pendientes por consolidar: `{stats['unconsolidated_messages']}`\n"
-        f"- Episodios consolidados (`memory_episodes`): `{stats['channel_episodes']}`\n"
-        f"- Perfil del canal: {profile_status}\n"
-        f"- Recuerdos de usuarios (`user_facts`): `{stats['total_user_facts']}`\n"
-        f"- Lore del servidor (`server_lore`): `{stats['guild_lore_count']}`\n"
-        f"- Red de conocimientos (`kg_nodes`/`kg_edges`/`alias`): `{stats['kg_nodes_count']}` / `{stats['kg_edges_count']}` / `{stats['user_aliases_count']}`\n"
-        f"- Conocimiento web (`web_knowledge`): `{stats['web_knowledge_count']}` | Auto-búsqueda: `{'ON' if (bot.web.enabled and bot.web.auto_verify_enabled) else 'OFF'}`\n"
-        f"- Ejemplos enseñados (`training_examples`): `{stats['training_examples_count']}` | Perfiles: `{stats['user_profiles_count']}`\n"
-        f"- Personalidad v`{stats['personality_version']}` (ánimo: _{stats['current_mood']}_, pensamientos: `{stats['thoughts_count']}`)\n"
-        f"- Modelos: chat `{bot.llm.model}` | embeddings `{bot.memory.embed_model}` | visión `{bot.vision.model if bot.vision is not None else 'OFF'}` | img `{bot.image_gen.model_id if bot.image_gen is not None else 'OFF'}`\n"
-        f"- Seguimiento inteligente: `{'ON (' + str(bot.smart_followup_window_seconds) + 's)' if bot.smart_followup_enabled else 'OFF'}`"
-    )
+    msg = await _build_estado_text(ctx.channel.id, guild_id)
     await send_chunked_ctx(ctx, msg)
+
+
+@bot.command(name="modo_juego", aliases=["gaming", "modojuego"])
+async def modo_juego(ctx: commands.Context, *, accion: str | None = None) -> None:
+    """Activa, desactiva o ajusta el Modo Juego y la política de recursos para BGE-M3 y Qwen."""
+    norm = (accion or "").strip().lower()
+    if not norm or norm in ("estado", "status", "ver"):
+        metrics = ollama_client.get_ollama_metrics()
+        host_lbl = f"`{bot.gaming_host_user_id}`" if bot.gaming_host_user_id else "no configurado (`GAMING_HOST_USER_ID` en `.env`)"
+        await ctx.send(
+            f"**Modo Juego:** `{'ON' if bot._gaming_mode else 'OFF'}` | "
+            f"**Política memoria (Proceso 2):** `{bot._gaming_memory_policy}` | "
+            f"**Auto-detección:** `{'ON' if bot._gaming_mode_auto else 'OFF'}` (host: {host_lbl})\n"
+            f"- Proceso 1 (Captura PG + Presencia + Voz + Seguimiento): `SIEMPRE ON`\n"
+            f"- Proceso 2 (BGE-M3 ctx `{metrics.get('embed_num_ctx')}`): activos `{metrics.get('active_embed', 0)}` (cola helper `{metrics.get('queued_helper', 0)}`)\n"
+            f"- Proceso 3 (Qwen ctx `{metrics.get('chat_num_ctx')}`): activos `{metrics.get('active_chat', 0)}` (cola int/bg `{metrics.get('queued_interactive', 0)}`/`{metrics.get('queued_background', 0)}`)\n"
+            "Usa `!modo_juego [on|off|throttle|defer|normal|auto on|auto off|estado]`."
+        )
+        return
+
+    if not _has_admin_or_host_permission(ctx.author, allow_gaming_host=True):
+        await ctx.send("Necesitas permiso `Manage Server` o ser el usuario `GAMING_HOST_USER_ID` para cambiar el Modo Juego.")
+        return
+
+    if norm in ("on", "activar", "si", "sí", "1", "true"):
+        state = await bot.set_gaming_mode(True, persist=True, unload_now=True)
+        await ctx.send(
+            f"**Modo Juego ACTIVADO** (política `{state['policy']}`, auto: `{'ON' if state['auto'] else 'OFF'}`). "
+            "Modelos inactivos descargados; captura PostgreSQL, voz, presencia y seguimiento permanecen activos con prioridad y límites para BGE-M3 y Qwen."
+        )
+    elif norm in ("off", "desactivar", "no", "0", "false"):
+        state = await bot.set_gaming_mode(False, persist=True, unload_now=False)
+        await ctx.send(
+            f"**Modo Juego desactivado** (política `{state['policy']}`, auto: `{'ON' if state['auto'] else 'OFF'}`). "
+            "BGE-M3 y Qwen vuelven a cadencias y contextos normales."
+        )
+    elif norm in ("throttle", "throttling", "bajo"):
+        state = await bot.set_gaming_mode(bot._gaming_mode, persist=True, unload_now=False, policy="throttle")
+        await ctx.send(
+            f"Política de memoria en Modo Juego fijada en **`{state['policy']}`**: "
+            "BGE-M3 (`1024` ctx + cooldown) y consolidación/evolución siguen corriendo en prioridad baja."
+        )
+    elif norm in ("defer", "diferir", "pausa"):
+        state = await bot.set_gaming_mode(bot._gaming_mode, persist=True, unload_now=False, policy="defer")
+        await ctx.send(
+            f"Política de memoria en Modo Juego fijada en **`{state['policy']}`**: "
+            "difiere consolidación/extracción en segundo plano durante el juego manteniendo captura PostgreSQL, RAG interactivo, voz y presencia."
+        )
+    elif norm == "normal":
+        state = await bot.set_gaming_mode(bot._gaming_mode, persist=True, unload_now=False, policy="normal")
+        await ctx.send(f"Política de memoria en Modo Juego fijada en **`{state['policy']}`**.")
+    elif norm in ("auto on", "auto_on", "auto activar", "auto si", "auto sí"):
+        state = await bot.set_gaming_mode(bot._gaming_mode, persist=True, unload_now=False, auto=True)
+        extra = "" if bot.gaming_host_user_id else " *(Nota: define `GAMING_HOST_USER_ID` en `.env` y activa Presence Intent para auto-detección por juego)*."
+        await ctx.send(f"Detección automática de Modo Juego **ACTIVADA** (actual: `{'ON' if state['enabled'] else 'OFF'}`).{extra}")
+    elif norm in ("auto off", "auto_off", "auto desactivar", "auto no"):
+        state = await bot.set_gaming_mode(bot._gaming_mode, persist=True, unload_now=False, auto=False)
+        await ctx.send(f"Detección automática de Modo Juego **desactivada** (actual: `{'ON' if state['enabled'] else 'OFF'}`).")
+    elif norm == "auto":
+        new_auto = not bot._gaming_mode_auto
+        await bot.set_gaming_mode(bot._gaming_mode, persist=True, unload_now=False, auto=new_auto)
+        await ctx.send(f"Detección automática de Modo Juego **{'ACTIVADA' if new_auto else 'desactivada'}**.")
+    else:
+        await ctx.send("Usa `!modo_juego [on|off|throttle|defer|normal|auto on|auto off|estado]`.")
 
 
 @bot.command(name="aprender_canal")
 async def aprender_canal(ctx: commands.Context, limite: int | None = None) -> None:
-    """Lee el historial completo (o últimos N mensajes) del canal y ordena las ideas en memoria."""
+    """Lee el historial completo (o últimos N mensajes) del canal y sus hilos."""
     if limite is not None and limite <= 0:
         await ctx.send("El límite debe ser un número mayor que 0 (o déjalo vacío para leer todo).")
         return
-
-    status_msg = await ctx.send(
-        f"Iniciando lectura del historial de <#{ctx.channel.id}>... "
-        "Puedes detenerlo en cualquier momento con `!detener_aprendizaje` sin perder lo ya guardado."
-    )
-
-    async def report_progress(text: str) -> None:
-        try:
-            await status_msg.edit(content=text[:1950])
-        except discord.HTTPException:
-            pass
-
-    try:
-        res = await bot.memory.ingest_discord_channel(
-            ctx.channel,
-            limit=limite,
-            progress_callback=report_progress,
-        )
-        if res.get("up_to_date"):
-            await status_msg.edit(
-                content=f"<#{ctx.channel.id}> ya está al día (no había mensajes nuevos ni pendientes por ordenar)."
-            )
-            return
-
-        if res.get("cancelled"):
-            prefix = "Aprendizaje detenido limpiamente en"
-        elif res.get("resumed"):
-            prefix = "Reanudado desde el último punto y completado en"
-        else:
-            prefix = "Listo, ya absorbí y ordené"
-        summary_msg = (
-            f"{prefix} <#{ctx.channel.id}>:\n"
-            f"- Mensajes nuevos revisados en Discord: `{res['messages_fetched']}` (`{res['messages_inserted']}` nuevos en BD)\n"
-            f"- Episodios creados: `{res['episodes_created']}`\n"
-            f"- Datos de usuarios guardados: `{res['facts_added']}`\n"
-            f"- Lore / chistes internos guardados: `{res['lore_added']}`\n"
-            "Usa `!resumen` o `!lore` para ver lo que entendí."
-        )
-        await status_msg.edit(content=summary_msg[:1950])
-    except RuntimeError as exc:
-        await status_msg.edit(content=str(exc))
-    except discord.Forbidden:
-        await status_msg.edit(
-            content="No tengo permiso para leer el historial de este canal (`Read Message History`)."
-        )
-    except Exception:
-        logger.exception("Fallo en !aprender_canal para %s", ctx.channel.id)
-        await status_msg.edit(
-            content="Ocurrió un error leyendo o consolidando el historial de este canal. Revisa la consola."
-        )
+    if bot.memory.is_global_ingestion_busy() or bot._server_ingestion_active:
+        await ctx.send("Ya hay un aprendizaje histórico en curso. Usa `!detener_aprendizaje` si deseas detenerlo primero.")
+        return
+    await _run_learn_channel_core(ctx.channel, ctx.channel, limite=limite)
 
 
 @bot.command(name="aprender_servidor")
+@commands.has_permissions(manage_guild=True)
 async def aprender_servidor(
     ctx: commands.Context,
     limite_por_canal: int | None = None,
 ) -> None:
-    """Lee y consolida el historial de todos los canales de texto accesibles del servidor."""
+    """Lee y consolida el historial de todos los canales y foros accesibles del servidor."""
     if ctx.guild is None:
         await ctx.send("Este comando solo funciona dentro de un servidor.")
         return
     if limite_por_canal is not None and limite_por_canal <= 0:
         await ctx.send("El límite por canal debe ser mayor que 0.")
         return
-
-    me = ctx.guild.me
-    channels = [
-        ch
-        for ch in ctx.guild.text_channels
-        if me is None
-        or (
-            ch.permissions_for(me).view_channel
-            and ch.permissions_for(me).read_message_history
-        )
-    ]
-    if not channels:
-        await ctx.send("No encontré canales de texto con permiso para leer historial.")
-        return
-
-    bot.memory.clear_cancel()
-    status_msg = await ctx.send(
-        f"Voy a leer y consolidar **{len(channels)}** canales de texto del servidor... "
-        "(Usa `!detener_aprendizaje` si quieres pausarlo guardando todo el avance)."
-    )
-
-    total_fetched = 0
-    total_inserted = 0
-    total_episodes = 0
-    total_facts = 0
-    total_lore = 0
-    up_to_date_channels = 0
-    failed_channels: list[str] = []
-
-    for idx, ch in enumerate(channels, start=1):
-        if bot.memory.is_cancel_requested():
-            break
-        try:
-            await status_msg.edit(
-                content=f"Revisando/retomando canal {idx}/{len(channels)}: <#{ch.id}>..."
-            )
-        except discord.HTTPException:
-            pass
-
-        try:
-            res = await bot.memory.ingest_discord_channel(
-                ch, limit=limite_por_canal, progress_callback=None, reset_cancel=False
-            )
-            if res.get("up_to_date"):
-                up_to_date_channels += 1
-            total_fetched += res["messages_fetched"]
-            total_inserted += res["messages_inserted"]
-            total_episodes += res["episodes_created"]
-            total_facts += res["facts_added"]
-            total_lore += res["lore_added"]
-            if res.get("cancelled"):
-                break
-        except Exception as exc:
-            logger.warning("Error ingiriendo canal #%s: %s", ch.name, exc)
-            failed_channels.append(f"#{ch.name}")
-
-    header = (
-        f"Aprendizaje de **{ctx.guild.name}** detenido limpiamente (progreso guardado)"
-        if bot.memory.is_cancel_requested()
-        else f"Aprendizaje incremental de **{ctx.guild.name}** completado ({len(channels)} canales)"
-    )
-    final_lines = [
-        f"{header}:",
-        f"- Canales ya al día (omitidos al instante): `{up_to_date_channels}`",
-        f"- Mensajes nuevos revisados: `{total_fetched}` (`{total_inserted}` nuevos en BD)",
-        f"- Episodios creados: `{total_episodes}`",
-        f"- Datos personales (`user_facts`): `{total_facts}`",
-        f"- Lore del servidor (`server_lore`): `{total_lore}`",
-    ]
-    if failed_channels:
-        final_lines.append(f"- Con error/omitidos: {', '.join(failed_channels)}")
-
-    await send_chunked_ctx(ctx, "\n".join(final_lines))
+    await _run_learn_server_core(ctx.guild, ctx.channel, limite_por_canal=limite_por_canal)
 
 
 @bot.command(name="detener_aprendizaje", aliases=["parar_aprendizaje", "cancelar_aprendizaje"])
 async def detener_aprendizaje(ctx: commands.Context) -> None:
     """Detiene limpiamente el aprendizaje histórico en curso conservando todo el avance."""
-    if not bot.memory._global_ingestion_lock.locked():
+    if not (bot.memory.is_global_ingestion_busy() or bot._server_ingestion_active):
         await ctx.send("No hay ningún aprendizaje histórico corriendo ahora mismo.")
         return
     bot.memory.request_cancel()
@@ -2671,7 +3347,10 @@ async def resumen(ctx: commands.Context) -> None:
 async def lore(ctx: commands.Context) -> None:
     """Lista la cultura, apodos y chistes internos guardados del servidor."""
     guild_id = ctx.guild.id if ctx.guild else None
-    items = await asyncio.to_thread(database.get_server_lore, guild_id, 50)
+    allowed_ids = get_author_allowed_channel_ids(ctx.guild, ctx.author)
+    items = await asyncio.to_thread(
+        database.get_server_lore, guild_id, 50, None, allowed_ids
+    )
     if not items:
         await ctx.send(
             "Todavía no hay lore guardado en este servidor. "
@@ -2732,8 +3411,9 @@ async def olvidar_lore(ctx: commands.Context, lore_id: int) -> None:
 
 @bot.command(name="buscar_memoria")
 async def buscar_memoria(ctx: commands.Context, *, consulta: str) -> None:
-    """Busca en episodios históricos y lore usando embeddings bge-m3 + FTS."""
+    """Busca en episodios históricos, mensajes originales y lore usando embeddings bge-m3 + FTS."""
     guild_id = ctx.guild.id if ctx.guild else None
+    allowed_ids = get_author_allowed_channel_ids(ctx.guild, ctx.author)
     res = await bot.memory.retrieve_relevant_memory(
         channel_id=ctx.channel.id,
         guild_id=guild_id,
@@ -2741,11 +3421,14 @@ async def buscar_memoria(ctx: commands.Context, *, consulta: str) -> None:
         top_episodes=5,
         top_lore=5,
         min_episode_score=0.18,
+        allowed_channel_ids=allowed_ids,
+        current_user_id=ctx.author.id,
     )
 
     episodes = res.get("episodes") or []
     lore_items = res.get("lore") or []
-    if not episodes and not lore_items:
+    raw_msgs = res.get("raw_messages") or []
+    if not episodes and not lore_items and not raw_msgs:
         await ctx.send(f"No encontré recuerdos históricos relevantes para: _{consulta}_")
         return
 
@@ -2764,11 +3447,20 @@ async def buscar_memoria(ctx: commands.Context, *, consulta: str) -> None:
             lines.append(
                 f"- `#{item['id']}` (score `{item['score']:.2f}`) **{item['title']}**: {item['description']}"
             )
+    if raw_msgs:
+        lines.append("\n**Mensajes históricos encontrados:**")
+        for rm in raw_msgs[:3]:
+            dt = rm.get("created_at")
+            dt_str = dt.strftime("%Y-%m-%d") if isinstance(dt, datetime) else "pasado"
+            ch_lbl = rm.get("channel_name") or str(rm.get("channel_id") or "")
+            snippet = str(rm.get("content") or "").replace("\n", " ")[:180]
+            lines.append(f"- `[{dt_str}]` (<#{rm.get('channel_id')}>) **{rm.get('username')}**: {snippet}")
 
     await send_chunked_ctx(ctx, "\n".join(lines))
 
 
 @bot.command(name="personalidad")
+@commands.has_permissions(manage_guild=True)
 async def personalidad(ctx: commands.Context, *, nuevo_prompt: str) -> None:
     """Cambia y guarda en PostgreSQL el system_prompt del bot."""
     clean_prompt = nuevo_prompt.strip()
@@ -2837,6 +3529,10 @@ async def recuerda(ctx: commands.Context, *, contenido: str) -> None:
         target_user.id,
         fact_text,
         "manual",
+        guild_id=(ctx.guild.id if ctx.guild else None),
+        channel_id=ctx.channel.id,
+        status="confirmed",
+        asserted_by_user_id=ctx.author.id,
     )
     if fact_id is None:
         await ctx.send(
@@ -2856,14 +3552,24 @@ async def memoria(
 ) -> None:
     """Lista los recuerdos guardados en user_facts con su ID."""
     target = usuario or ctx.author
-    facts = await asyncio.to_thread(database.get_user_facts, target.id)
+    guild_id = ctx.guild.id if ctx.guild else None
+    allowed_ids = get_author_allowed_channel_ids(ctx.guild, ctx.author)
+    facts_map = await asyncio.to_thread(
+        database.get_facts_for_users,
+        [target.id],
+        guild_id=guild_id,
+        allowed_channel_ids=allowed_ids,
+    )
+    facts = facts_map.get(target.id, [])
     if not facts:
         await ctx.send(f"No tengo recuerdos guardados de **{target.display_name}** todavía.")
         return
 
     lines = [f"**Memoria guardada de {target.display_name}:**"]
     for item in facts:
-        lines.append(f"`#{item['id']}` — {item['fact']} _({item['source']})_")
+        st = item.get("status") or "confirmed"
+        tag = f", {st}" if st != "confirmed" else ""
+        lines.append(f"`#{item['id']}` — {item['fact']} _({item['source']}{tag})_")
 
     await send_chunked_ctx(ctx, "\n".join(lines))
 
@@ -2880,6 +3586,7 @@ async def olvida(ctx: commands.Context, fact_id: int) -> None:
 
 
 @bot.command(name="reset")
+@commands.has_permissions(manage_guild=True)
 async def reset(ctx: commands.Context) -> None:
     """Borra solo el historial reciente de este canal sin tocar user_facts ni memoria consolidada."""
     deleted_count = await asyncio.to_thread(
@@ -3136,6 +3843,7 @@ async def conocimiento(ctx: commands.Context, *, consulta: str = "") -> None:
 
 
 @bot.command(name="olvidar_web")
+@commands.has_permissions(manage_guild=True)
 async def olvidar_web(ctx: commands.Context, knowledge_id: int) -> None:
     """Elimina un registro de web_knowledge por su ID."""
     deleted = await asyncio.to_thread(database.delete_web_knowledge, knowledge_id)
@@ -3173,8 +3881,9 @@ async def cmd_quien_es(ctx: commands.Context, *, nombre: str) -> None:
     """Muestra qué sabe Ultron de un miembro, sus apodos y conexiones en la red."""
     guild_id = ctx.guild.id if ctx.guild else None
     g_members = list(ctx.guild.members) if ctx.guild else None
+    allowed_ids = get_author_allowed_channel_ids(ctx.guild, ctx.author)
     dossier = await asyncio.to_thread(
-        bot.kg.format_entity_dossier, guild_id, nombre, g_members
+        bot.kg.format_entity_dossier, guild_id, nombre, g_members, allowed_ids
     )
     await send_chunked_ctx(ctx, dossier)
 
@@ -3184,8 +3893,9 @@ async def cmd_red(ctx: commands.Context, *, entidad: str = "") -> None:
     """Muestra la red de conocimientos completa o filtrada por una persona/tema."""
     guild_id = ctx.guild.id if ctx.guild else None
     g_members = list(ctx.guild.members) if ctx.guild else None
+    allowed_ids = get_author_allowed_channel_ids(ctx.guild, ctx.author)
     dossier = await asyncio.to_thread(
-        bot.kg.format_entity_dossier, guild_id, entidad, g_members
+        bot.kg.format_entity_dossier, guild_id, entidad, g_members, allowed_ids
     )
     await send_chunked_ctx(ctx, dossier)
 
@@ -3226,7 +3936,9 @@ async def evolucionar(ctx: commands.Context) -> None:
         res = await bot.evolution.reflect_and_evolve(
             guild_id=guild_id, channel_id=ctx.channel.id, force=True
         )
-        updated_profiles = await bot.evolution.refresh_user_profiles(max_users=4)
+        updated_profiles = await bot.evolution.refresh_user_profiles(
+            max_users=4, guild_id=guild_id, force=True
+        )
 
     if not res.get("evolved"):
         await status_msg.edit(
@@ -3245,6 +3957,7 @@ async def evolucionar(ctx: commands.Context) -> None:
 
 
 @bot.command(name="auto_evolucion")
+@commands.has_permissions(manage_guild=True)
 async def auto_evolucion(
     ctx: commands.Context,
     estado: str,
@@ -3270,6 +3983,7 @@ async def auto_evolucion(
 
 
 @bot.command(name="revertir_personalidad")
+@commands.has_permissions(manage_guild=True)
 async def revertir_personalidad(ctx: commands.Context, version: int) -> None:
     """Restaura una versión previa de personality_history en bot_config."""
     row = await asyncio.to_thread(database.get_personality_version, version)
@@ -3417,6 +4131,7 @@ async def entrenamientos(ctx: commands.Context) -> None:
 
 
 @bot.command(name="borrar_entrenamiento")
+@commands.has_permissions(manage_guild=True)
 async def borrar_entrenamiento(ctx: commands.Context, example_id: int) -> None:
     """Elimina un ejemplo de training_examples por su ID."""
     deleted = await asyncio.to_thread(database.delete_training_example, example_id)
@@ -3427,43 +4142,24 @@ async def borrar_entrenamiento(ctx: commands.Context, example_id: int) -> None:
 
 
 @bot.command(name="escuchar_servidor")
+@commands.has_permissions(manage_guild=True)
 async def escuchar_servidor(ctx: commands.Context, estado: str = "on") -> None:
-    """Activa modo escucha en todos los canales accesibles del servidor para aprender de todos."""
+    """Activa modo escucha en todos los canales y foros accesibles del servidor."""
     if ctx.guild is None:
         await ctx.send("Este comando solo funciona en un servidor.")
         return
 
     norm = estado.strip().lower()
     enable_listen = norm in ("on", "activar", "si", "sí", "1", "true")
-    me = ctx.guild.me
-    channels = [
-        ch
-        for ch in ctx.guild.text_channels
-        if me is None
-        or (
-            ch.permissions_for(me).view_channel
-            and ch.permissions_for(me).read_message_history
-        )
-    ]
-    changed = 0
-    for ch in channels:
-        cfg = await asyncio.to_thread(database.get_channel_settings, ch.id)
-        if enable_listen:
-            if not cfg or not cfg.get("enabled") or cfg.get("mode") == "off":
-                await asyncio.to_thread(database.set_channel_mode, ch.id, "listen", True)
-                changed += 1
-        else:
-            if cfg and cfg.get("mode") == "listen":
-                await asyncio.to_thread(database.set_channel_mode, ch.id, "off", False)
-                changed += 1
+    changed = await _apply_listen_server(ctx.guild, enable_listen)
 
     if enable_listen:
         await ctx.send(
-            f"Modo **escucha** activado en `{changed}` canales adicionales de **{ctx.guild.name}** "
+            f"Modo **escucha** activado en `{changed}` canales/foros adicionales de **{ctx.guild.name}** "
             "(los canales que ya tenían modo `siempre` o `espontáneo` se respetaron sin cambios)."
         )
     else:
-        await ctx.send(f"Modo **escucha** apagado en `{changed}` canales.")
+        await ctx.send(f"Modo **escucha** apagado en `{changed}` canales/foros.")
 
 
 @bot.command(name="perfil")
@@ -3495,12 +4191,16 @@ async def perfil(
 async def actualizar_perfiles(ctx: commands.Context) -> None:
     """Analiza mensajes y consolida perfiles de personalidad de los usuarios del servidor."""
     status_msg = await ctx.send("Analizando mensajes de todos los miembros activos...")
+    guild_id = ctx.guild.id if ctx.guild else None
     async with ctx.channel.typing():
-        count = await bot.evolution.refresh_user_profiles(max_users=12)
+        count = await bot.evolution.refresh_user_profiles(
+            max_users=12, guild_id=guild_id, force=True
+        )
     await status_msg.edit(content=f"Listo: actualizados `{count}` perfiles de usuarios.")
 
 
 @bot.command(name="exportar_dataset")
+@commands.has_permissions(manage_guild=True)
 async def exportar_dataset(ctx: commands.Context) -> None:
     """Exporta conversaciones y enseñanzas del servidor a JSONL ChatML para fine-tuning."""
     guild_id = ctx.guild.id if ctx.guild else None
@@ -3510,6 +4210,102 @@ async def exportar_dataset(ctx: commands.Context) -> None:
     await ctx.send(
         f"Dataset exportado con `{count}` ejemplos de entrenamiento ChatML en `{path_str}`."
     )
+
+
+@bot.command(name="tablas", aliases=["habilidades", "skills", "funciones"])
+async def tablas(ctx: commands.Context) -> None:
+    """Lista las tablas ultron_ext_* y habilidades dinámicas creadas por Ultron."""
+    txt = await _build_dynamic_extensions_text(ctx.guild.id if ctx.guild else None)
+    await send_chunked_ctx(ctx, txt)
+
+
+@bot.command(name="crear_tabla")
+async def crear_tabla(ctx: commands.Context, *, descripcion: str) -> None:
+    """Pide a Ultron diseñar y crear una tabla ultron_ext_* segura en PostgreSQL."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    async with ctx.channel.typing():
+        res = await bot.autonomy.propose_and_build_table(
+            guild_id, descripcion, created_by=f"cmd:{ctx.author.display_name}", interactive=True
+        )
+    if res.get("ok"):
+        tbl = res["table"]
+        cols = ", ".join(
+            f"`{c.get('name')}` ({c.get('type')})"
+            for c in (tbl.get("columns_json") or [])
+            if isinstance(c, dict)
+        )
+        await ctx.send(
+            f"Tabla `{tbl['table_name']}` creada e integrada.\n- Propósito: {tbl['purpose']}\n- Columnas: {cols}"
+        )
+    else:
+        await ctx.send(f"No se pudo crear la tabla: {res.get('error')}")
+
+
+@bot.command(name="crear_habilidad", aliases=["crear_funcion", "crear_skill"])
+async def crear_habilidad(ctx: commands.Context, *, descripcion: str) -> None:
+    """Pide a Ultron diseñar, validar por AST, probar en seco y activar una habilidad propia."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    async with ctx.channel.typing():
+        res = await bot.autonomy.propose_and_build_skill(
+            guild_id, descripcion, created_by=f"cmd:{ctx.author.display_name}", interactive=True
+        )
+    if res.get("ok"):
+        sk = res["skill"]
+        trigs = ", ".join(f"`{p}`" for p in (sk.get("trigger_patterns") or []))
+        extra = f"\n- Tabla creada: `{res['table']['table_name']}`" if res.get("table") else ""
+        await ctx.send(
+            f"Habilidad `{sk['name']}` (v{sk['version']}) validada y activada.\n"
+            f"- Descripción: {sk['description']}\n- Triggers: {trigs}{extra}"
+        )
+    else:
+        await ctx.send(f"No se pudo activar la habilidad: {res.get('error')}")
+
+
+@bot.command(name="automejora", aliases=["mejorate", "autoevolucion_func"])
+async def automejora(ctx: commands.Context) -> None:
+    """Hace que Ultron evalúe por su cuenta qué tabla o función le falta integrar y la construya."""
+    guild_id = ctx.guild.id if ctx.guild else None
+    async with ctx.channel.typing():
+        res = await bot.autonomy.autonomous_self_review(guild_id, force=True)
+    act = res.get("action")
+    refl = res.get("reflection") or ""
+    if act == "create_table" and res.get("ok"):
+        tbl = res["table"]
+        await send_chunked_ctx(ctx, f"{refl}\n\nTabla creada: `{tbl['table_name']}` — {tbl['purpose']}")
+    elif act == "add_column" and res.get("ok"):
+        tbl = res["table"]
+        await send_chunked_ctx(ctx, f"{refl}\n\nColumna añadida en `{tbl['table_name']}`.")
+    elif act == "create_skill" and res.get("ok"):
+        sk = res["skill"]
+        await send_chunked_ctx(ctx, f"{refl}\n\nHabilidad activada: `{sk['name']}` — {sk['description']}")
+    elif act == "none":
+        await send_chunked_ctx(ctx, refl or "Revisé mi memoria y funciones; no necesito crear nada nuevo ahora.")
+    else:
+        await send_chunked_ctx(ctx, f"Auto-revisión ({act}) detenida: {res.get('error') or res.get('reason')}")
+
+
+@bot.command(name="desactivar_habilidad", aliases=["desactivar_skill"])
+async def desactivar_habilidad(ctx: commands.Context, nombre: str) -> None:
+    """Desactiva una habilidad dinámica de Ultron."""
+    try:
+        ok = await asyncio.to_thread(database.set_ultron_skill_status, nombre, "disabled")
+    except ValueError as exc:
+        await ctx.send(str(exc))
+        return
+    bot.autonomy.invalidate_cache(ctx.guild.id if ctx.guild else None)
+    await ctx.send(f"Habilidad `{nombre}` desactivada." if ok else f"No encontré la habilidad `{nombre}`.")
+
+
+@bot.command(name="activar_habilidad", aliases=["activar_skill"])
+async def activar_habilidad(ctx: commands.Context, nombre: str) -> None:
+    """Reactiva una habilidad dinámica de Ultron."""
+    try:
+        ok = await asyncio.to_thread(database.set_ultron_skill_status, nombre, "active")
+    except ValueError as exc:
+        await ctx.send(str(exc))
+        return
+    bot.autonomy.invalidate_cache(ctx.guild.id if ctx.guild else None)
+    await ctx.send(f"Habilidad `{nombre}` activada." if ok else f"No encontré la habilidad `{nombre}`.")
 
 
 @bot.command(name="ayuda")
@@ -3537,18 +4333,27 @@ async def ayuda(ctx: commands.Context) -> None:
         "- `!activar_canal` / `!desactivar_canal` — Atajo rápido para modo `siempre` u `off`\n"
         "- `!callate` / `!habla` — Pasa a solo lectura (`listen`, o escribe `no hables` / `solo lee`) o vuelve a hablar (`ultron ya puedes hablar`)\n"
         "- `!estado` — Config del canal y métricas de memoria en PostgreSQL\n\n"
-        "**Memoria histórica (lectura y ordenamiento de ideas):**\n"
-        "- `!aprender_canal [limite]` — Lee el historial de este canal, lo guarda y lo ordena en episodios + embeddings + lore\n"
-        "- `!aprender_servidor [limite_por_canal]` — Lee y ordena todos los canales de texto del servidor\n"
+        "**Memoria histórica (canales, hilos y foros con privacidad por canal):**\n"
+        "- `!aprender_canal [limite]` — Lee el historial del canal y sus hilos, lo guarda y lo ordena en episodios + embeddings + lore + red\n"
+        "- `!aprender_servidor [limite_por_canal]` — Lee y ordena todos los canales, foros e hilos accesibles del servidor\n"
         "- `!detener_aprendizaje` — Detiene limpiamente el aprendizaje en curso guardando todo el avance\n"
         "- `!resumen` — Muestra el perfil panorámico y últimos episodios del canal\n"
-        "- `!buscar_memoria <consulta>` — Busca en episodios y lore con RAG híbrido\n"
+        "- `!buscar_memoria <consulta>` — Busca en episodios, mensajes históricos y lore con RAG híbrido\n"
         "- `!lore` / `!agregar_lore Título | Descripción` / `!olvidar_lore <id>` — Gestiona chistes internos y tradiciones\n\n"
+        "**Rendimiento y Modo Juego (3 procesos: Captura PG / BGE-M3 / Qwen):**\n"
+        "- `!modo_juego [on|off|throttle|defer|normal|auto on|auto off|estado]` / `ultron modo juego` — Separa prioridades y límites para `BGE-M3` y `Qwen` manteniendo captura, voz, presencia y seguimiento activos\n"
+        f"- Modelos activos por defecto: `{bot.llm.model}` (chat/visión) + `{bot.memory.embed_model}` (embeddings)\n\n"
         "**Visión, imágenes e internet:**\n"
         "- `!ver [pregunta]` — Analiza imágenes adjuntas o respondidas (si `VISION_ENABLED=true`)\n"
         "- `!imagina <prompt>` — Genera una imagen local en RTX 5060 Ti (si `IMAGE_GEN_ENABLED=true`)\n"
         "- `!buscar <consulta>` / `!leer_web <url>` — Investiga en internet a fondo y guarda/enriquece lo aprendido en BD (además auto-verifica si no está seguro)\n"
         "- `!conocimiento [consulta]` / `!olvidar_web <id>` — Lista, busca u olvida el conocimiento web guardado en PostgreSQL\n\n"
+        "**Auto-extensión propia (tablas `ultron_ext_*` y `dynamic_skills/` en sandbox):**\n"
+        "- `!tablas` / `!habilidades` / `ultron qué tablas te has creado` — Lista tablas y funciones creadas por Ultron\n"
+        "- `!crear_tabla <idea>` / `ultron créate una tabla para ...` — Ultron diseña y crea una tabla `ultron_ext_*`\n"
+        "- `!crear_habilidad <idea>` / `ultron créate una función para ...` — Ultron programa, valida en AST y activa una habilidad\n"
+        "- `!automejora` / `ultron piensa qué te falta y mejórate` — Ultron decide solo qué tabla o habilidad integrar\n"
+        "- `!desactivar_habilidad <nombre>` / `!activar_habilidad <nombre>` — Control de habilidades creadas\n\n"
         "**Personalidad evolutiva y entrenamiento colaborativo:**\n"
         "- `!evolucion` / `!evolucionar` — Ver pensamientos propios, ánimo y evolución de `bot_config`\n"
         "- `!auto_evolucion <on|off> [mensajes]` / `!revertir_personalidad <version>`\n"
@@ -3567,6 +4372,9 @@ async def ayuda(ctx: commands.Context) -> None:
 @bot.event
 async def on_command_error(ctx: commands.Context, error: commands.CommandError) -> None:
     if isinstance(error, commands.CommandNotFound):
+        return
+    if isinstance(error, (commands.MissingPermissions, commands.CheckFailure)):
+        await ctx.send("Necesitas permiso de administrar servidor (`Manage Server`) para usar este comando.")
         return
     if isinstance(error, commands.MissingRequiredArgument):
         await ctx.send(

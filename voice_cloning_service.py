@@ -185,15 +185,15 @@ class VoiceCloningService:
         duration = float(len(mono)) / 48000.0
         return mono, duration
 
-    async def transcribe_pcm_48k_stereo(self, pcm_bytes: bytes) -> tuple[str, float]:
-        """Transcribe audio PCM 48kHz estéreo recibido de Discord usando faster-whisper."""
-        mono, duration = self._pcm_48k_stereo_to_mono_f32(pcm_bytes)
+    @staticmethod
+    def _prepare_16k_audio_sync(pcm_bytes: bytes) -> tuple[np.ndarray | None, float]:
+        mono, duration = VoiceCloningService._pcm_48k_stereo_to_mono_f32(pcm_bytes)
         if duration < 0.35:
-            return "", duration
+            return None, duration
 
         rms = float(np.sqrt(np.mean(np.square(mono))))
         if rms < 0.0035:
-            return "", duration
+            return None, duration
 
         from scipy.signal import resample_poly
 
@@ -204,7 +204,13 @@ class VoiceCloningService:
             audio_16k = np.clip(audio_16k * gain, -0.99, 0.99)
 
         pad_sil = np.zeros(4000, dtype=np.float32)
-        padded_16k = np.concatenate([pad_sil, audio_16k, pad_sil])
+        return np.concatenate([pad_sil, audio_16k, pad_sil]), duration
+
+    async def transcribe_pcm_48k_stereo(self, pcm_bytes: bytes) -> tuple[str, float]:
+        """Transcribe audio PCM 48kHz estéreo recibido de Discord usando faster-whisper."""
+        padded_16k, duration = await asyncio.to_thread(self._prepare_16k_audio_sync, pcm_bytes)
+        if padded_16k is None:
+            return "", duration
 
         async with self._whisper_lock:
             def _run_stt() -> str:
@@ -231,14 +237,13 @@ class VoiceCloningService:
             return "", duration
         return transcript, duration
 
-    async def save_training_sample_wav(
-        self,
-        user_id: int,
-        sample_index: int,
+    @staticmethod
+    def _save_training_sample_sync(
         pcm_bytes: bytes,
+        user_dir: Path,
+        sample_index: int,
     ) -> tuple[Path | None, float]:
-        """Limpia silencios, normaliza y guarda una muestra WAV 24kHz para XTTS-v2."""
-        mono, raw_duration = self._pcm_48k_stereo_to_mono_f32(pcm_bytes)
+        mono, raw_duration = VoiceCloningService._pcm_48k_stereo_to_mono_f32(pcm_bytes)
         if raw_duration < 1.2:
             return None, raw_duration
 
@@ -264,11 +269,22 @@ class VoiceCloningService:
             return None, clean_duration
         normalized = np.clip((trimmed / peak) * 0.90, -0.99, 0.99)
 
-        user_dir = self.voices_dir / str(int(user_id))
         user_dir.mkdir(parents=True, exist_ok=True)
         out_path = user_dir / f"sample_{int(sample_index)}_{uuid.uuid4().hex[:6]}.wav"
-        await asyncio.to_thread(sf.write, str(out_path), normalized, 24000, "PCM_16")
+        sf.write(str(out_path), normalized, 24000, "PCM_16")
         return out_path, clean_duration
+
+    async def save_training_sample_wav(
+        self,
+        user_id: int,
+        sample_index: int,
+        pcm_bytes: bytes,
+    ) -> tuple[Path | None, float]:
+        """Limpia silencios, normaliza y guarda una muestra WAV 24kHz para XTTS-v2."""
+        user_dir = self.voices_dir / str(int(user_id))
+        return await asyncio.to_thread(
+            self._save_training_sample_sync, pcm_bytes, user_dir, sample_index
+        )
 
     async def synthesize_default_tts(self, text: str) -> Path:
         """Sintetiza voz rápida por defecto en español usando Edge-TTS."""
@@ -409,17 +425,21 @@ class VoiceCloningService:
         if self._last_xtts_used and (time.monotonic() - self._last_xtts_used) >= self.xtts_idle_seconds:
             await self.unload_xtts()
 
+    @staticmethod
+    def _gc_and_empty_cache_sync() -> None:
+        gc.collect()
+        if "torch" in sys.modules:
+            torch_mod = sys.modules["torch"]
+            if torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+
     async def unload_xtts(self) -> None:
         """Descarga explícitamente XTTS-v2 de memoria."""
         async with self._xtts_lock:
             if self._xtts is not None:
                 self._xtts = None
                 self._last_xtts_used = 0.0
-                gc.collect()
-                if "torch" in sys.modules:
-                    torch_mod = sys.modules["torch"]
-                    if torch_mod.cuda.is_available():
-                        torch_mod.cuda.empty_cache()
+                await asyncio.to_thread(self._gc_and_empty_cache_sync)
                 logger.info("Modelo XTTS-v2 descargado de RAM/VRAM.")
 
     async def unload_whisper_if_idle(self) -> None:
@@ -438,8 +458,25 @@ class VoiceCloningService:
             if self._whisper is not None:
                 self._whisper = None
                 self._last_whisper_used = 0.0
-                gc.collect()
+                await asyncio.to_thread(self._gc_and_empty_cache_sync)
                 logger.info("Modelo faster-whisper descargado de RAM.")
+
+    def cleanup_orphan_tmp_audio(self, max_age_seconds: int = 3600) -> int:
+        """Elimina archivos temporales huérfanos en tmp_audio/ tras reinicios abruptos."""
+        if not self.tmp_audio_dir.exists():
+            return 0
+        now = time.time()
+        removed = 0
+        for item in self.tmp_audio_dir.iterdir():
+            if not item.is_file():
+                continue
+            try:
+                if (now - item.stat().st_mtime) >= max_age_seconds:
+                    item.unlink(missing_ok=True)
+                    removed += 1
+            except OSError:
+                pass
+        return removed
 
     def delete_user_voice_files(self, user_id: int) -> None:
         """Borra las muestras locales WAV del usuario indicado."""

@@ -37,6 +37,7 @@ models/
 # Logs, sistema operativo e IDE
 *.log
 logs/
+backups/
 .DS_Store
 Thumbs.db
 desktop.ini

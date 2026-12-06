@@ -475,3 +475,208 @@ CREATE INDEX IF NOT EXISTS idx_kg_edges_source
 
 CREATE INDEX IF NOT EXISTS idx_kg_edges_target
     ON kg_edges (target_node_id, confidence DESC) WHERE NOT superseded;
+
+-- Migraciones incrementales v7: memoria permanente, hilos, trazabilidad, fiabilidad, privacidad y modo juego
+
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS reply_to_message_id BIGINT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS parent_channel_id BIGINT;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS is_thread BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE messages ADD COLUMN IF NOT EXISTS edited_at TIMESTAMP;
+
+CREATE INDEX IF NOT EXISTS idx_messages_channel_id
+    ON messages (channel_id, id);
+
+CREATE INDEX IF NOT EXISTS idx_messages_user_role_id
+    ON messages (discord_user_id, role, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_guild_created
+    ON messages (guild_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_messages_fts
+    ON messages USING GIN (to_tsvector('spanish', COALESCE(content, '')));
+
+ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS guild_id BIGINT;
+ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS channel_id BIGINT;
+ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'unverified';
+ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS confidence REAL NOT NULL DEFAULT 0.65;
+ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS asserted_by_user_id BIGINT;
+ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS source_message_id BIGINT;
+ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS valid_until TIMESTAMP;
+ALTER TABLE user_facts ADD COLUMN IF NOT EXISTS superseded_by BIGINT;
+
+UPDATE user_facts
+SET status = 'confirmed', confidence = 0.95
+WHERE source IN ('manual', 'correction') AND status = 'unverified';
+
+UPDATE user_facts
+SET confidence = 0.70
+WHERE source = 'history' AND status = 'unverified' AND confidence = 0.65;
+
+CREATE INDEX IF NOT EXISTS idx_user_facts_user_status
+    ON user_facts (discord_user_id, status, created_at DESC);
+
+ALTER TABLE user_aliases ADD COLUMN IF NOT EXISTS confidence REAL NOT NULL DEFAULT 0.70;
+ALTER TABLE user_aliases ADD COLUMN IF NOT EXISTS evidence TEXT;
+ALTER TABLE user_aliases ADD COLUMN IF NOT EXISTS source_message_id BIGINT;
+
+UPDATE user_aliases
+SET confidence = 0.98
+WHERE source = 'manual' AND confidence < 0.98;
+
+UPDATE user_aliases
+SET confidence = 0.60
+WHERE alias_type = 'derived' AND confidence = 0.70;
+
+CREATE INDEX IF NOT EXISTS idx_user_aliases_user
+    ON user_aliases (discord_user_id);
+
+ALTER TABLE memory_episodes ADD COLUMN IF NOT EXISTS parent_channel_id BIGINT;
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_memory_episodes_chan_range
+    ON memory_episodes (channel_id, start_message_id, end_message_id)
+    WHERE start_message_id IS NOT NULL AND end_message_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_memory_episodes_guild_time
+    ON memory_episodes (guild_id, start_time DESC, end_time DESC);
+
+ALTER TABLE server_lore ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'unverified';
+ALTER TABLE server_lore ADD COLUMN IF NOT EXISTS confidence REAL NOT NULL DEFAULT 0.70;
+ALTER TABLE server_lore ADD COLUMN IF NOT EXISTS event_time TIMESTAMP;
+ALTER TABLE server_lore ADD COLUMN IF NOT EXISTS source_message_id BIGINT;
+
+UPDATE server_lore
+SET status = 'confirmed', confidence = 0.95
+WHERE source = 'manual' AND status = 'unverified';
+
+CREATE INDEX IF NOT EXISTS idx_server_lore_channel
+    ON server_lore (channel_id);
+
+ALTER TABLE kg_edges ADD COLUMN IF NOT EXISTS channel_id BIGINT;
+ALTER TABLE kg_edges ADD COLUMN IF NOT EXISTS source_message_id BIGINT;
+ALTER TABLE kg_edges ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'unverified';
+ALTER TABLE kg_edges ADD COLUMN IF NOT EXISTS valid_until TIMESTAMP;
+
+CREATE INDEX IF NOT EXISTS idx_kg_edges_active
+    ON kg_edges (scope_guild_id, source_node_id, relation_norm)
+    WHERE NOT superseded;
+
+CREATE INDEX IF NOT EXISTS idx_kg_nodes_guild_user
+    ON kg_nodes (scope_guild_id, discord_user_id)
+    WHERE discord_user_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_kg_nodes_guild_rank
+    ON kg_nodes (scope_guild_id, mention_count DESC, updated_at DESC);
+
+ALTER TABLE channel_profiles ADD COLUMN IF NOT EXISTS parent_channel_id BIGINT;
+
+CREATE INDEX IF NOT EXISTS idx_channel_profiles_guild
+    ON channel_profiles (guild_id);
+
+CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_chan_started
+    ON ingestion_jobs (channel_id, started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_ingestion_jobs_status
+    ON ingestion_jobs (status);
+
+CREATE INDEX IF NOT EXISTS idx_voice_sessions_open_user
+    ON voice_sessions (discord_user_id, channel_id)
+    WHERE left_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_voice_sessions_open_guild
+    ON voice_sessions (guild_id)
+    WHERE left_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_user_activity_sessions_guild_started
+    ON user_activity_sessions (guild_id, started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_user_activity_sessions_open_guild
+    ON user_activity_sessions (guild_id)
+    WHERE ended_at IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_users_last_seen
+    ON users (last_seen DESC);
+
+INSERT INTO bot_config (key, value)
+VALUES ('gaming_mode_enabled', 'false')
+ON CONFLICT (key) DO NOTHING;
+
+INSERT INTO bot_config (key, value)
+VALUES ('gaming_mode_auto', 'false')
+ON CONFLICT (key) DO NOTHING;
+
+INSERT INTO personality_history (
+    version, previous_prompt, new_prompt, reflection, learned_slang, current_mood, messages_analyzed, source
+)
+SELECT
+    1,
+    NULL,
+    v2.previous_prompt,
+    'Versión inicial base (semilla automática para permitir revertir a v1)',
+    '',
+    'sarcástico, observador y con humor ácido',
+    0,
+    'seed'
+FROM personality_history v2
+WHERE v2.version = 2
+  AND v2.previous_prompt IS NOT NULL
+  AND NOT EXISTS (SELECT 1 FROM personality_history WHERE version = 1)
+LIMIT 1;
+
+-- ============================================================
+-- Esquema v8: Auto-extensión segura (tablas ultron_ext_* y habilidades)
+-- ============================================================
+
+CREATE TABLE IF NOT EXISTS ultron_dynamic_tables (
+    id BIGSERIAL PRIMARY KEY,
+    table_name TEXT NOT NULL UNIQUE,
+    guild_id BIGINT,
+    scope_guild_id BIGINT NOT NULL DEFAULT 0,
+    purpose TEXT NOT NULL,
+    columns_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+    created_by TEXT NOT NULL DEFAULT 'ultron_auto',
+    reason TEXT,
+    row_count INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active',
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_ultron_dynamic_tables_prefix CHECK (table_name ~ '^ultron_ext_[a-z][a-z0-9_]{2,46}$'),
+    CONSTRAINT chk_ultron_dynamic_tables_status CHECK (status IN ('active', 'archived'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_ultron_dynamic_tables_scope
+    ON ultron_dynamic_tables (scope_guild_id, status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS ultron_skills (
+    id BIGSERIAL PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    guild_id BIGINT,
+    scope_guild_id BIGINT NOT NULL DEFAULT 0,
+    description TEXT NOT NULL,
+    skill_type TEXT NOT NULL DEFAULT 'python',
+    trigger_patterns TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+    target_table TEXT,
+    code TEXT,
+    config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+    status TEXT NOT NULL DEFAULT 'active',
+    version INTEGER NOT NULL DEFAULT 1,
+    run_count INTEGER NOT NULL DEFAULT 0,
+    error_count INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    created_by TEXT NOT NULL DEFAULT 'ultron_auto',
+    created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+    CONSTRAINT chk_ultron_skills_name CHECK (name ~ '^[a-z][a-z0-9_]{2,46}$'),
+    CONSTRAINT chk_ultron_skills_type CHECK (skill_type IN ('data', 'python')),
+    CONSTRAINT chk_ultron_skills_status CHECK (status IN ('active', 'disabled', 'error'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_ultron_skills_scope_status
+    ON ultron_skills (scope_guild_id, status, updated_at DESC);
+
+INSERT INTO bot_config (key, value)
+VALUES ('autonomy_self_extend_enabled', 'true')
+ON CONFLICT (key) DO NOTHING;
+
+INSERT INTO bot_config (key, value)
+VALUES ('autonomy_last_review_at', '')
+ON CONFLICT (key) DO NOTHING;

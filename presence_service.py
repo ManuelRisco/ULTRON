@@ -371,10 +371,27 @@ class PresenceService:
 
         return f"{member.display_name} [{', '.join(tags)}]"
 
+    @staticmethod
+    def is_member_playing_game(guild: discord.Guild | None, user_id: int) -> str | None:
+        """Devuelve el nombre del juego si el miembro tiene actividad Playing activa."""
+        if guild is None or not user_id:
+            return None
+        member = guild.get_member(user_id)
+        if member is None:
+            return None
+        for act in getattr(member, "activities", ()) or ():
+            act_type = getattr(act, "type", None)
+            if act_type == discord.ActivityType.playing:
+                name = str(getattr(act, "name", "") or "").strip()
+                if name:
+                    return name
+        return None
+
     async def build_voice_status_report(
         self,
         guild: discord.Guild | None,
         target_channel: discord.VoiceChannel | discord.StageChannel | None = None,
+        allowed_channel_ids: set[int] | None = None,
     ) -> str:
         """Genera un resumen completo en español de quién está en voz, quién no habla y quién transmite."""
         if guild is None:
@@ -389,6 +406,10 @@ class PresenceService:
                 + list(getattr(guild, "stage_channels", []) or [])
             )
         )
+        if allowed_channel_ids is not None:
+            channels = [
+                ch for ch in channels if getattr(ch, "id", None) in allowed_channel_ids
+            ]
 
         lines: list[str] = []
         active_humans = 0
@@ -511,6 +532,7 @@ class PresenceService:
         participant_ids: list[int],
         active_voice_channel_id: int | None = None,
         include_voice: bool = True,
+        allowed_channel_ids: set[int] | None = None,
     ) -> str:
         """Contexto breve en tiempo real sobre voz, streams y juegos para inyectar a Qwen."""
         if guild is None:
@@ -525,6 +547,12 @@ class PresenceService:
                 getattr(guild, "stage_channels", []) or []
             )
             for vc in all_voice:
+                if (
+                    allowed_channel_ids is not None
+                    and vc.id not in allowed_channel_ids
+                    and vc.id != active_voice_channel_id
+                ):
+                    continue
                 humans = [m for m in vc.members if not m.bot]
                 if not humans and vc.id != active_voice_channel_id:
                     continue

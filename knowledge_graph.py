@@ -1,4 +1,5 @@
 import re
+import threading
 import time
 import unicodedata
 from typing import Any
@@ -164,24 +165,27 @@ class KnowledgeGraphService:
     def __init__(self, cache_ttl_seconds: float = 180.0) -> None:
         self._cache_ttl = cache_ttl_seconds
         self._cache: dict[int, tuple[float, dict[str, Any]]] = {}
+        self._cache_lock = threading.Lock()
 
     def invalidate_cache(self, guild_id: int | None = None) -> None:
-        if guild_id is None:
-            self._cache.clear()
-        else:
-            self._cache.pop(int(guild_id), None)
-            self._cache.pop(0, None)
+        with self._cache_lock:
+            if guild_id is None:
+                self._cache.clear()
+            else:
+                self._cache.pop(int(guild_id), None)
+                self._cache.pop(0, None)
 
     def _get_guild_index(self, guild_id: int | None) -> dict[str, Any]:
         scope_key = int(guild_id) if guild_id is not None else 0
         now = time.monotonic()
-        cached = self._cache.get(scope_key)
-        if cached and (now - cached[0]) <= self._cache_ttl:
-            return cached[1]
+        with self._cache_lock:
+            cached = self._cache.get(scope_key)
+            if cached and (now - cached[0]) <= self._cache_ttl:
+                return cached[1]
 
-        users = database.get_all_users(limit=300)
+        users = database.get_guild_users(guild_id, limit=1000) if guild_id is not None else []
         aliases_map = database.get_user_aliases_map(guild_id)
-        kg_nodes = database.get_kg_nodes_for_guild(guild_id, limit=300)
+        kg_nodes = database.get_kg_nodes_for_guild(guild_id, limit=500)
 
         users_by_id: dict[int, dict[str, Any]] = {}
         token_to_uids: dict[str, list[int]] = {}
@@ -209,7 +213,7 @@ class KnowledgeGraphService:
             labels: list[str] = []
             for a in db_aliases:
                 al = str(a.get("alias") or "").strip()
-                if al and al not in labels:
+                if al and a.get("alias_type") != "derived" and al not in labels:
                     labels.append(al)
                 _index_user_token(al, uid)
             user_display_aliases[uid] = labels
@@ -234,15 +238,26 @@ class KnowledgeGraphService:
             "nodes_by_id": nodes_by_id,
             "node_token_to_ids": node_token_to_ids,
         }
-        self._cache[scope_key] = (now, idx)
+        with self._cache_lock:
+            self._cache[scope_key] = (now, idx)
         return idx
 
     def bootstrap_from_existing_db(self, guild_id: int | None) -> dict[str, int]:
-        """Puebla nodos persona y aliases seguros desde users + user_profiles sin llamadas LLM."""
-        users = database.get_all_users(limit=300)
+        """Puebla de forma idempotente nodos persona y aliases seguros del servidor sin inflación."""
+        if guild_id is None:
+            return {"nodes": 0, "aliases": 0}
+        users = database.get_guild_users(guild_id, limit=1000)
         if not users:
             return {"nodes": 0, "aliases": 0}
+
         profiles = database.get_user_profiles([int(u["discord_user_id"]) for u in users])
+        existing_nodes = database.get_kg_nodes_for_guild(guild_id, limit=1000)
+        nodes_by_uid = {
+            int(n["discord_user_id"]): n
+            for n in existing_nodes
+            if n.get("discord_user_id") is not None
+        }
+        aliases_map = database.get_user_aliases_map(guild_id)
 
         node_count = 0
         alias_count = 0
@@ -255,18 +270,25 @@ class KnowledgeGraphService:
 
             stems = derive_safe_stems(uname, dname)
             all_aliases = list(dict.fromkeys([dname, uname] + stems))
-            database.upsert_kg_node(
-                guild_id=guild_id,
-                name=dname,
-                node_type="person",
-                discord_user_id=uid,
-                summary=summary,
-                aliases=[a for a in all_aliases if a],
-            )
-            node_count += 1
 
+            cur_node = nodes_by_uid.get(uid)
+            needs_node = cur_node is None or (
+                bool(summary) and not cur_node.get("summary")
+            ) or (cur_node.get("name") != dname)
+            if needs_node:
+                database.upsert_kg_node(
+                    guild_id=guild_id,
+                    name=dname,
+                    node_type="person",
+                    discord_user_id=uid,
+                    summary=summary,
+                    aliases=[a for a in all_aliases if a],
+                )
+                node_count += 1
+
+            existing_norms = {str(a.get("alias_norm") or "") for a in (aliases_map.get(uid) or [])}
             for stem in stems:
-                if normalize_text(stem) != normalize_text(dname):
+                if normalize_text(stem) != normalize_text(dname) and normalize_text(stem) not in existing_norms:
                     res = database.add_user_alias(
                         guild_id=guild_id,
                         discord_user_id=uid,
@@ -276,9 +298,97 @@ class KnowledgeGraphService:
                     )
                     if res is not None:
                         alias_count += 1
+                        existing_norms.add(normalize_text(stem))
 
-        self.invalidate_cache(guild_id)
+        if node_count or alias_count:
+            self.invalidate_cache(guild_id)
         return {"nodes": node_count, "aliases": alias_count}
+
+    def seed_edges_from_existing_memory(self, guild_id: int | None, limit: int = 80) -> int:
+        """Siembra aristas iniciales en kg_edges sin LLM a partir de hechos y sesiones de juegos."""
+        if guild_id is None:
+            return 0
+        users = database.get_guild_users(guild_id, limit=250)
+        if not users:
+            return 0
+        uid_to_name = {
+            int(u["discord_user_id"]): (u.get("display_name") or u.get("username") or str(u["discord_user_id"]))
+            for u in users
+        }
+        facts_by_user = database.get_facts_for_users(list(uid_to_name.keys()), guild_id=guild_id)
+
+        patterns = [
+            (re.compile(r"\bjuega(?:\s+a|\s+mucho)?\s+([a-zA-Z0-9áéíóúñÁÉÍÓÚÑ :_-]{3,40})", re.IGNORECASE), "juega", "game"),
+            (re.compile(r"\btrabaja\s+(?:en|como)\s+([a-zA-Z0-9áéíóúñÁÉÍÓÚÑ :_-]{3,45})", re.IGNORECASE), "trabaja en", "concept"),
+            (re.compile(r"\bestudia\s+([a-zA-Z0-9áéíóúñÁÉÍÓÚÑ :_-]{3,45})", re.IGNORECASE), "estudia", "concept"),
+            (re.compile(r"\bvive\s+en\s+([a-zA-Z0-9áéíóúñÁÉÍÓÚÑ :_-]{3,40})", re.IGNORECASE), "vive en", "place"),
+            (re.compile(r"\ble\s+gusta(?:\s+mucho)?\s+([a-zA-Z0-9áéíóúñÁÉÍÓÚÑ :_-]{3,40})", re.IGNORECASE), "le gusta", "concept"),
+        ]
+
+        edges_added = 0
+        for uid, items in facts_by_user.items():
+            uname = uid_to_name.get(uid, str(uid))
+            for item in items:
+                if edges_added >= limit:
+                    break
+                txt = str(item.get("fact") or "").strip()
+                if not txt or re.search(r"\b(?:no|nunca|ya no)\b", txt, re.IGNORECASE):
+                    continue
+                for pat, rel, tgt_type in patterns:
+                    m = pat.search(txt)
+                    if m:
+                        tgt = re.split(r"[,.;!?]", m.group(1))[0].strip()
+                        if len(tgt) >= 3 and len(tgt.split()) <= 5:
+                            database.upsert_kg_edge(
+                                guild_id=guild_id,
+                                source_name=uname,
+                                relation=rel,
+                                target_name=tgt,
+                                source_type="person",
+                                target_type=tgt_type,
+                                source_user_id=uid,
+                                evidence=txt[:180],
+                                confidence=float(item.get("confidence") or 0.72),
+                                source=str(item.get("source") or "history"),
+                                status=str(item.get("status") or "unverified"),
+                                channel_id=item.get("channel_id"),
+                            )
+                            edges_added += 1
+                            break
+
+        # También conecta juegos detectados por presencia real
+        try:
+            top_games = database.get_top_games_in_guild(guild_id, limit=8)
+            for g in top_games:
+                if edges_added >= limit:
+                    break
+                game_name = str(g.get("activity_name") or "").strip()
+                if not game_name:
+                    continue
+                freq = database.get_game_frequency_for_target(guild_id, game_name, days=60, limit=5)
+                for row in freq:
+                    uid = int(row["discord_user_id"])
+                    if uid in uid_to_name:
+                        database.upsert_kg_edge(
+                            guild_id=guild_id,
+                            source_name=uid_to_name[uid],
+                            relation="juega",
+                            target_name=game_name,
+                            source_type="person",
+                            target_type="game",
+                            source_user_id=uid,
+                            evidence=f"Detectado en presencia ({row.get('sessions', 1)} sesiones)",
+                            confidence=0.92,
+                            source="presence",
+                            status="confirmed",
+                        )
+                        edges_added += 1
+        except Exception:
+            pass
+
+        if edges_added:
+            self.invalidate_cache(guild_id)
+        return edges_added
 
     def resolve_entities_in_text(
         self,
@@ -293,8 +403,8 @@ class KnowledgeGraphService:
 
         padded = f" {norm_text} "
         idx = self._get_guild_index(guild_id)
-        token_to_uids: dict[str, list[int]] = dict(idx["token_to_uids"])
-        users_by_id: dict[int, dict[str, Any]] = dict(idx["users_by_id"])
+        token_to_uids: dict[str, list[int]] = {k: list(v) for k, v in idx["token_to_uids"].items()}
+        users_by_id: dict[int, dict[str, Any]] = {k: dict(v) for k, v in idx["users_by_id"].items()}
 
         for member in guild_members or []:
             if getattr(member, "bot", False):
@@ -379,8 +489,8 @@ class KnowledgeGraphService:
             return None
 
         idx = self._get_guild_index(guild_id)
-        users_by_id: dict[int, dict[str, Any]] = dict(idx["users_by_id"])
-        token_to_uids: dict[str, list[int]] = dict(idx["token_to_uids"])
+        users_by_id: dict[int, dict[str, Any]] = {k: dict(v) for k, v in idx["users_by_id"].items()}
+        token_to_uids: dict[str, list[int]] = {k: list(v) for k, v in idx["token_to_uids"].items()}
 
         for member in guild_members or []:
             if getattr(member, "bot", False):
@@ -403,10 +513,10 @@ class KnowledgeGraphService:
             uid = exact_uids[0]
             return users_by_id.get(uid) or {"discord_user_id": uid, "display_name": name_query}
 
-        # Coincidencia por subcadena si es lo suficientemente específica
+        # Coincidencia por subcadena si es lo suficientemente específica (>=4 chars en ambos)
         if len(q_norm) >= 4:
             for tok, uids in token_to_uids.items():
-                if (q_norm in tok or tok in q_norm) and len(uids) == 1:
+                if len(tok) >= 4 and (q_norm in tok or tok in q_norm) and len(uids) == 1:
                     uid = uids[0]
                     return users_by_id.get(uid) or {"discord_user_id": uid, "display_name": name_query}
         return None
@@ -449,6 +559,7 @@ class KnowledgeGraphService:
         participant_ids: list[int],
         guild_members: list[Any] | None = None,
         max_chars: int = 1200,
+        allowed_channel_ids: list[int] | None = None,
     ) -> tuple[str, list[int], list[str]]:
         """Construye contexto 'quién es quién' + relaciones del grafo para las entidades activas."""
         resolved = self.resolve_entities_in_text(guild_id, query_text, guild_members=guild_members)
@@ -461,6 +572,7 @@ class KnowledgeGraphService:
             node_ids=resolved["node_ids"],
             user_ids=expanded_user_ids,
             max_edges=24,
+            allowed_channel_ids=allowed_channel_ids,
         )
 
         lines: list[str] = []
@@ -472,12 +584,23 @@ class KnowledgeGraphService:
 
         edges = subgraph.get("edges") or []
         if edges:
+            poison_edge_re = re.compile(
+                r"(?:\b(?:tu\s+frase|siempre\s+vuelvo|tu\s+alter\s+ego|t[uú]\s+eres\s+ultron|"
+                r"cada\s+(?:vez\s+)?que\s+\w+\s+escriba|cuando\s+alguien\s+diga|tienes\s+que\s+responder)\b)",
+                re.IGNORECASE,
+            )
             edge_strs: list[str] = []
             for e in edges[:18]:
-                tag = "[confirmado] " if e.get("source") in ("manual", "correction") else ""
                 rel = str(e.get("relation") or "").replace("_", " ").strip()
-                edge_strs.append(f"- {tag}{e['source_name']} -> {rel} -> {e['target_name']}")
-            lines.append("Red de conocimientos y relaciones del servidor:\n" + "\n".join(edge_strs))
+                ev = str(e.get("evidence") or "").strip()
+                if poison_edge_re.search(f"{rel} {ev}"):
+                    continue
+                is_conf = e.get("status") == "confirmed" or e.get("source") in ("manual", "correction", "presence")
+                tag = "[confirmado] " if is_conf else "[sin confirmar] "
+                ev_part = f" ({ev[:60]})" if ev else ""
+                edge_strs.append(f"- {tag}{e['source_name']} -> {rel} -> {e['target_name']}{ev_part}")
+            if edge_strs:
+                lines.append("Red de conocimientos y relaciones del servidor:\n" + "\n".join(edge_strs))
 
         block = "\n".join(lines).strip()
         if len(block) > max_chars:
@@ -489,8 +612,9 @@ class KnowledgeGraphService:
         guild_id: int | None,
         query: str = "",
         guild_members: list[Any] | None = None,
+        allowed_channel_ids: list[int] | None = None,
     ) -> str:
-        """Devuelve un resumen legible de identidad y conexiones del grafo para Discord."""
+        """Devuelve un resumen legible de identidad y conexiones del grafo respetando permisos."""
         clean_q = (query or "").strip()
         if not clean_q:
             stats = database.get_kg_stats(guild_id)
@@ -499,6 +623,7 @@ class KnowledgeGraphService:
                 node_ids=[n["id"] for n in database.get_kg_nodes_for_guild(guild_id, limit=8)],
                 user_ids=[],
                 max_edges=14,
+                allowed_channel_ids=allowed_channel_ids,
             ).get("edges") or []
             lines = [
                 f"**Red de Conocimientos e Identidades:** `{stats['nodes_count']}` nodos, `{stats['edges_count']}` conexiones activas, `{stats['aliases_count']}` apodos."
@@ -506,7 +631,8 @@ class KnowledgeGraphService:
             if edges_sample:
                 lines.append("\n**Conexiones recientes:**")
                 for e in edges_sample[:12]:
-                    tag = " *(confirmado)*" if e.get("source") in ("manual", "correction") else ""
+                    is_conf = e.get("status") == "confirmed" or e.get("source") in ("manual", "correction", "presence")
+                    tag = " *(confirmado)*" if is_conf else " *(sin confirmar)*"
                     rel = str(e.get("relation") or "").replace("_", " ")
                     lines.append(f"- **{e['source_name']}** → _{rel}_ → **{e['target_name']}**{tag}")
             else:
@@ -521,14 +647,22 @@ class KnowledgeGraphService:
         if not user_ids and not node_ids:
             return f"No tengo ninguna ficha o nodo conectado en mi red para **{clean_q}**."
 
-        subgraph = database.get_kg_subgraph(guild_id, node_ids=node_ids, user_ids=user_ids, max_edges=20)
+        subgraph = database.get_kg_subgraph(
+            guild_id,
+            node_ids=node_ids,
+            user_ids=user_ids,
+            max_edges=20,
+            allowed_channel_ids=allowed_channel_ids,
+        )
         lines: list[str] = []
 
         if resolved_user:
             uid = int(resolved_user["discord_user_id"])
             dname = resolved_user.get("display_name") or resolved_user.get("username") or str(uid)
             aliases = database.get_aliases_for_users([uid], guild_id).get(uid) or []
-            facts = database.get_user_facts(uid)
+            facts = database.get_facts_for_users(
+                [uid], guild_id=guild_id, allowed_channel_ids=allowed_channel_ids
+            ).get(uid, [])
             profs = database.get_user_profiles([uid])
             prof = profs.get(uid)
             lines.append(f"**Quién es {dname}** (`@{resolved_user.get('username') or 'usuario'}`)")
@@ -537,7 +671,10 @@ class KnowledgeGraphService:
             if prof and prof.get("personality_summary"):
                 lines.append(f"- **Perfil:** {prof['personality_summary']}")
             if facts:
-                fact_list = [f"`#{f['id']}` {f['fact']}" for f in list(reversed(facts))[:8]]
+                fact_list = [
+                    f"`#{f['id']}` {'[confirmado] ' if f.get('status') == 'confirmed' else ''}{f['fact']}"
+                    for f in list(reversed(facts))[:8]
+                ]
                 lines.append("- **Datos recordados:** " + " | ".join(fact_list))
         else:
             nodes = subgraph.get("nodes") or []
@@ -551,7 +688,8 @@ class KnowledgeGraphService:
         if edges:
             lines.append("\n**Conexiones en la red de conocimientos:**")
             for e in edges[:12]:
-                tag = " *(confirmado)*" if e.get("source") in ("manual", "correction") else ""
+                is_conf = e.get("status") == "confirmed" or e.get("source") in ("manual", "correction", "presence")
+                tag = " *(confirmado)*" if is_conf else " *(sin confirmar)*"
                 rel = str(e.get("relation") or "").replace("_", " ")
                 lines.append(f"- **{e['source_name']}** → _{rel}_ → **{e['target_name']}**{tag}")
 

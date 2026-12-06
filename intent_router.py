@@ -58,7 +58,8 @@ _VOICE_TRAIN_SELF_RE = re.compile(
 _VOICE_TRAIN_TARGET_RE = re.compile(
     r"\b(?:entrena(?:r|s)?|entrenes|clona(?:r|s)?|clones|replica(?:r|s)?|repliques|"
     r"aprende(?:r|s)?|aprendas|estudia(?:r|s)?|estudies)\s+"
-    r"(?:(?:una\s+)?nueva\s+voz\s+(?:de\s+|para\s+)?|(?:la\s+)?voz\s+de\s+|la\s+voz\s+a\s+)(.+)$"
+    r"(?:(?:una\s+)?nueva\s+voz\s+(?:de\s+|para\s+)?|(?:la\s+)?voz\s+de\s+|la\s+voz\s+a\s+)(.+)$",
+    re.IGNORECASE,
 )
 _VOICE_TRAIN_GENERIC_RE = re.compile(
     r"\b(?:entrena(?:r|s)?\s+(?:una\s+)?nueva\s+voz|quiero\s+entrenar\s+(?:una\s+)?voz|modo\s+(?:de\s+)?(?:usar|entrenar)\s+(?:la\s+)?voz)\b"
@@ -71,7 +72,8 @@ _VOICE_USE_SELF_RE = re.compile(
 _VOICE_USE_TARGET_RE = re.compile(
     r"\b(?:usa(?:r|s)?|uses|utiliza(?:r|s)?|utilices|habla(?:r|s)?\s+con|hables\s+con|"
     r"ponte|pongas|cambia(?:r|s)?(?:\s+tu\s+voz)?\s+a|cambies(?:\s+tu\s+voz)?\s+a|"
-    r"imita(?:r|s)?|imites|pon(?:gas)?\s+(?:la\s+)?)\s*(?:la\s+)?voz\s+(?:de\s+|del\s+)(.+)$"
+    r"imita(?:r|s)?|imites|pon(?:gas)?\s+(?:la\s+)?)\s*(?:la\s+)?voz\s+(?:de\s+|del\s+)(.+)$",
+    re.IGNORECASE,
 )
 
 _VOICE_LEAVE_RE = re.compile(
@@ -81,7 +83,7 @@ _VOICE_LEAVE_RE = re.compile(
 _VOICE_JOIN_RE = re.compile(
     r"^(?:entra(?:r|te)?|metete|mete(?:r|te)?|ven(?:te)?|conectate|unete|sube(?:te)?|pasa(?:te)?)"
     r"(?:\s+(?:conmigo|aqui|aca|ya))?"
-    r"(?:\s+(?:al?|en)\s+(?:la\s+)?(?:(?:canal\s+(?:de\s+)?)?voz|llamada|call|voice|vc))?"
+    r"(?:\s+(?:al?|en)\s+(?:la\s+)?(?:(?:canal\s+(?:de\s+)?)?voz|llama?da|call|voice|vc))?"
     r"(?:\s+(?:de|a|al|llamado)?\s*(.+))?$"
 )
 
@@ -123,8 +125,32 @@ _LISTEN_SERVER_OFF_RE = re.compile(
 _AUTONOMOUS_ON_RE = re.compile(
     r"^(?:activa\s+(?:el\s+)?modo\s+autonomo|ponte\s+autonomo|modo\s+autonomo)\b"
 )
+_AUTONOMOUS_OFF_RE = re.compile(
+    r"^(?:desactiva\s+(?:el\s+)?modo\s+autonomo|quita\s+(?:el\s+)?modo\s+autonomo|"
+    r"sal\s+de(?:l)?\s+modo\s+autonomo|apaga\s+(?:el\s+)?modo\s+autonomo)\b"
+)
+_GAMING_MODE_OFF_RE = re.compile(
+    r"^(?:desactiva|quita|apaga|deshabilita)\s+(?:el\s+)?modo\s+(?:juego|gaming|gamer)\b|"
+    r"^sal\s+de(?:l)?\s+modo\s+(?:juego|gaming|gamer)\b|"
+    r"^modo\s+(?:juego|gaming|gamer)\s+(?:off|desactivado|apagado)\b|"
+    r"^ya\s+deje\s+de\s+jugar\b"
+)
+_GAMING_MODE_STATUS_RE = re.compile(
+    r"^(?:estado\s+(?:del\s+)?modo\s+(?:juego|gaming|gamer)|"
+    r"modo\s+(?:juego|gaming|gamer)\s+(?:estado|status)|"
+    r"(?:estas|sigues)\s+en\s+modo\s+(?:juego|gaming|gamer)|"
+    r"como\s+esta\s+(?:el\s+)?modo\s+(?:juego|gaming|gamer))\b"
+)
+_GAMING_MODE_ON_RE = re.compile(
+    r"^(?:activa|enciende|habilita|pon)\s+(?:el\s+)?modo\s+(?:juego|gaming|gamer)\b|"
+    r"^(?:entra|ponte)\s+(?:en|al)\s+modo\s+(?:juego|gaming|gamer)\b|"
+    r"^modo\s+(?:juego|gaming|gamer)\s*(?:on|activado|activar|encendido)?$|"
+    r"^voy\s+a\s+jugar\b"
+)
 _REMEMBER_FACT_RE = re.compile(
-    r"^(?:recuerda|acuerdate|anota|guarda|grabate|aprende|no\s+(?:te\s+)?olvides)\s+(?:bien\s+)?(?:de\s+)?(?:que\s+)?(.+)$"
+    r"^(?:recuerda|acuerdate|anota|guarda|grabate|aprende|no\s+(?:te\s+)?olvides)\s+"
+    r"(?:bien\s+)?(?:de\s+)?(?:que\s+)?"
+    r"(?!cuando\b|aquella\s+vez\b|esa\s+vez\b|lo\s+que\b|como\s+cuando\b)(.+)$"
 )
 _REMEMBER_TRAILING_RE = re.compile(
     r"^(?:(?:esc[uú]chame|mira|oye|acu[eé]rdate|gr[aá]bate|an[oó]tate)\s+)?(.+?)"
@@ -140,7 +166,7 @@ _LINK_ALIAS_ROLE_RE = re.compile(
     re.IGNORECASE,
 )
 _LINK_SELF_ALIAS_RE = re.compile(
-    r"^(?:mi\s+nombre\s+(?:real\s+)?es|ll[aá]mame|dime)\s+[\"']?([a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]{2,28})[\"']?[!.\s]*$",
+    r"^(?:mi\s+nombre\s+(?:real\s+)?es|ll[aá]mame|puedes\s+llamarme)\s+[\"']?([a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]{2,28})[\"']?[!.\s]*$",
     re.IGNORECASE,
 )
 _LINK_MENTION_IS_RE = re.compile(
@@ -155,7 +181,8 @@ _KG_OVERVIEW_RE = re.compile(
 )
 _TEACH_EXAMPLE_RE = re.compile(
     r"^(?:cuando|si)\s+(?:alguien\s+)?(?:te\s+)?(?:digan?|escriban?)\s+[\"']?(.+?)[\"']?\s+"
-    r"(?:responde|di|contesta)(?:le|les)?\s+[\"']?(.+?)[\"']?$"
+    r"(?:responde|di|contesta)(?:le|les)?\s+[\"']?(.+?)[\"']?$",
+    re.IGNORECASE,
 )
 _CHANNEL_SUMMARY_RE = re.compile(
     r"^(?:resumen\s+(?:del\s+|de\s+este\s+)?canal|resume(?:me)?\s+este\s+canal|que\s+sabes\s+de\s+este\s+canal)\b"
@@ -171,6 +198,34 @@ _WEB_KNOWLEDGE_LIST_RE = re.compile(
     r"|que\s+(?:investigaste|buscaste)"
     r"|conocimiento\s+(?:de\s+la\s+|en\s+la\s+)?web"
     r"|tus\s+fuentes\s+de\s+internet)\b"
+)
+_SELF_CREATE_TABLE_RE = re.compile(
+    r"^(?:crea(?:te)?|haz(?:te)?|arma(?:te)?|integra(?:te)?|agrega(?:te)?|dise[nñ]a(?:te)?)\s+"
+    r"(?:una\s+)?(?:nueva\s+)?tabla(?:\s+(?:propia|nueva|dinamica|en\s+(?:tu\s+)?(?:bd|base\s+de\s+datos)))?\s+"
+    r"(?:para|de|sobre|que\s+guarde)\s+(.+)$",
+    re.IGNORECASE,
+)
+_SELF_CREATE_SKILL_RE = re.compile(
+    r"^(?:crea(?:te)?|haz(?:te)?|arma(?:te)?|programa(?:te)?|agrega(?:te)?|aumenta(?:te)?|desarrolla(?:te)?)\s+"
+    r"(?:una\s+)?(?:nueva\s+)?(?:funcion|habilidad|funcionalidad|skill|modulo|herramienta)(?:\s+(?:propia|nueva|dinamica))?\s+"
+    r"(?:para|que|de)\s+(.+)$",
+    re.IGNORECASE,
+)
+_SELF_AUTO_UPGRADE_RE = re.compile(
+    r"\b(?:piensa\s+que\s+te\s+falta|revisa\s+que\s+te\s+falta|mejorate\s+solo|"
+    r"automejora(?:te)?|evoluciona\s+tus\s+(?:funciones|tablas|habilidades)|"
+    r"aumenta(?:te)?\s+(?:tus\s+)?funciones(?:\s+por\s+tu\s+cuenta)?|"
+    r"crea\s+algo\s+nuevo\s+por\s+tu\s+cuenta|revisa\s+tu\s+base\s+de\s+datos\s+y\s+mejora)\b"
+)
+_SELF_LIST_EXT_RE = re.compile(
+    r"\b(?:que\s+(?:tablas|funciones|habilidades|skills|modulos)\s+(?:te\s+has\s+creado|creaste|tienes\s+propi[ao]s|has\s+creado)"
+    r"|lista\s+(?:de\s+)?tus\s+(?:tablas|funciones|habilidades|skills)"
+    r"|tus\s+(?:tablas|funciones|habilidades|skills)\s+(?:propi[ao]s|cread[ao]s|dinamic[ao]s))\b"
+)
+_SELF_TOGGLE_SKILL_RE = re.compile(
+    r"^(?:(desactiva|apaga|deshabilita)|(activa|enciende|habilita))\s+"
+    r"(?:la\s+)?(?:funcion|habilidad|skill|modulo)\s+([a-z0-9_ -]{2,48})[!.\s]*$",
+    re.IGNORECASE,
 )
 
 
@@ -282,7 +337,7 @@ def detect_natural_intent(
     m_join = _VOICE_JOIN_RE.search(cmd_norm)
     if m_join:
         has_voice_kw = bool(
-            re.search(r"\b(?:voz|canal|llamada|call|voice|vc)\b", cmd_norm)
+            re.search(r"\b(?:voz|canal|llama?da|call|voice|vc)\b", cmd_norm)
         )
         if has_voice_kw:
             raw_chan = (m_join.group(1) or "").strip(" ?.!,")
@@ -312,8 +367,43 @@ def detect_natural_intent(
         return {"intent": "listen_server_on"}
     if _LISTEN_SERVER_OFF_RE.search(cmd_norm):
         return {"intent": "listen_server_off"}
+    if _GAMING_MODE_OFF_RE.search(cmd_norm):
+        return {"intent": "gaming_mode_off"}
+    if _GAMING_MODE_STATUS_RE.search(cmd_norm):
+        return {"intent": "gaming_mode_status"}
+    if _GAMING_MODE_ON_RE.search(cmd_norm):
+        return {"intent": "gaming_mode_on"}
+    if _AUTONOMOUS_OFF_RE.search(cmd_norm):
+        return {"intent": "autonomous_off"}
     if _AUTONOMOUS_ON_RE.search(cmd_norm):
         return {"intent": "autonomous_on"}
+
+    m_toggle_sk = _SELF_TOGGLE_SKILL_RE.match(cmd_norm)
+    if m_toggle_sk:
+        enable_flag = bool(m_toggle_sk.group(2))
+        sk_name = m_toggle_sk.group(3).strip(" .")
+        if len(sk_name) >= 2:
+            return {"intent": "self_toggle_skill", "skill_name": sk_name, "enable": enable_flag}
+
+    m_mk_table = _SELF_CREATE_TABLE_RE.match(cmd_norm)
+    if m_mk_table:
+        m_mk_raw = _SELF_CREATE_TABLE_RE.match(cmd_raw)
+        need = (m_mk_raw.group(1) if m_mk_raw else m_mk_table.group(1)).strip(" .?!")
+        if len(need) >= 4:
+            return {"intent": "self_create_table", "need": need}
+
+    m_mk_skill = _SELF_CREATE_SKILL_RE.match(cmd_norm)
+    if m_mk_skill:
+        m_sk_raw = _SELF_CREATE_SKILL_RE.match(cmd_raw)
+        goal = (m_sk_raw.group(1) if m_sk_raw else m_mk_skill.group(1)).strip(" .?!")
+        if len(goal) >= 4:
+            return {"intent": "self_create_skill", "goal": goal}
+
+    if _SELF_AUTO_UPGRADE_RE.search(cmd_norm):
+        return {"intent": "self_auto_upgrade"}
+
+    if _SELF_LIST_EXT_RE.search(cmd_norm):
+        return {"intent": "self_list_extensions"}
 
     m_teach = _TEACH_EXAMPLE_RE.search(cmd_raw)
     if m_teach:

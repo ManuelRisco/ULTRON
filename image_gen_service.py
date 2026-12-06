@@ -6,17 +6,9 @@ import os
 import re
 from typing import Any
 
-import aiohttp
-from openai import AsyncOpenAI
+import ollama_client
 
 logger = logging.getLogger(__name__)
-
-
-def _derive_ollama_root(base_url: str) -> str:
-    root = (base_url or "http://localhost:11434").strip().rstrip("/")
-    if root.endswith("/v1"):
-        root = root[:-3]
-    return root.rstrip("/")
 
 
 class ImageGenService:
@@ -31,61 +23,40 @@ class ImageGenService:
         raw_base = ollama_base_url or os.getenv(
             "OLLAMA_BASE_URL", "http://localhost:11434/v1"
         )
-        self.ollama_root = _derive_ollama_root(raw_base)
+        self.ollama_root = ollama_client.resolve_ollama_root(raw_base)
         self._lock = asyncio.Lock()
         self._pipe: Any = None
 
+    def is_busy(self) -> bool:
+        return self._lock.locked()
+
     async def _unload_ollama_models(self) -> None:
         """Descarga temporalmente modelos activos de Ollama para liberar VRAM para PyTorch."""
-        timeout = aiohttp.ClientTimeout(total=15.0)
         try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
-                async with session.get(f"{self.ollama_root}/api/ps") as resp:
-                    if resp.status >= 400:
-                        return
-                    data = await resp.json()
-
-                models = data.get("models") or []
-                for m in models:
-                    name = m.get("name") or m.get("model")
-                    if not name:
-                        continue
-                    try:
-                        async with session.post(
-                            f"{self.ollama_root}/api/generate",
-                            json={"model": name, "keep_alive": 0},
-                        ) as r1:
-                            if r1.status >= 400:
-                                async with session.post(
-                                    f"{self.ollama_root}/api/embed",
-                                    json={"model": name, "input": "", "keep_alive": 0},
-                                ):
-                                    pass
-                        logger.info("VRAM liberada descargando temporalmente %s", name)
-                    except Exception as exc:
-                        logger.warning("No se pudo descargar %s de Ollama: %s", name, exc)
-            if models:
-                await asyncio.sleep(0.4)
+            unloaded = await ollama_client.unload_all_models(
+                base_url=self.ollama_root, only_if_idle=False
+            )
+            if unloaded:
+                await asyncio.sleep(0.2)
         except Exception as exc:
-            logger.warning("No se pudo consultar /api/ps en Ollama: %s", exc)
+            logger.warning("No se pudieron descargar modelos de Ollama: %s", exc)
 
     async def enhance_prompt_with_llm(
         self,
         spanish_prompt: str,
-        openai_client: AsyncOpenAI | None,
-        chat_model: str | None,
+        openai_client: Any = None,
+        chat_model: str | None = None,
     ) -> str:
         """Traduce y enriquece una descripción en español a un prompt visual en inglés para SDXL-Turbo."""
+        del openai_client  # Mantenido solo por compatibilidad de firma
         raw = re.sub(r"\s+", " ", spanish_prompt or "").strip()
         if not raw:
             return "a cool futuristic cyberpunk robot sitting in a dark neon room, detailed digital art"
-        if openai_client is None or not chat_model:
-            return raw
+        eff_model = chat_model or os.getenv("OLLAMA_MODEL", "huihui_ai/qwen2.5-vl-abliterated:7b")
 
         try:
-            resp = await openai_client.chat.completions.create(
-                model=chat_model,
-                messages=[
+            content = await ollama_client.ollama_chat(
+                [
                     {
                         "role": "system",
                         "content": (
@@ -97,11 +68,14 @@ class ImageGenService:
                     },
                     {"role": "user", "content": raw},
                 ],
+                model=eff_model,
                 temperature=0.4,
                 max_tokens=140,
+                timeout=45.0,
+                base_url=self.ollama_root,
+                priority=ollama_client.PRIORITY_INTERACTIVE,
             )
-            enhanced = re.sub(r"\s+", " ", (resp.choices[0].message.content or "")).strip()
-            enhanced = enhanced.strip('"\'')
+            enhanced = re.sub(r"\s+", " ", content).strip().strip('"\'')
             return enhanced if len(enhanced) >= 6 else raw
         except Exception as exc:
             logger.warning("Fallo mejorando prompt de imagen con LLM: %s", exc)
@@ -166,7 +140,7 @@ class ImageGenService:
     async def generate_image(
         self,
         prompt: str,
-        openai_client: AsyncOpenAI | None = None,
+        openai_client: Any = None,
         chat_model: str | None = None,
         width: int = 512,
         height: int = 512,
@@ -177,8 +151,9 @@ class ImageGenService:
             en_prompt = await self.enhance_prompt_with_llm(
                 prompt, openai_client, chat_model
             )
-            await self._unload_ollama_models()
-            png_bytes = await asyncio.to_thread(
-                self._run_generation_sync, en_prompt, width, height, steps
-            )
+            async with ollama_client.ollama_slot(priority=ollama_client.PRIORITY_INTERACTIVE):
+                await self._unload_ollama_models()
+                png_bytes = await asyncio.to_thread(
+                    self._run_generation_sync, en_prompt, width, height, steps
+                )
             return png_bytes, en_prompt

@@ -185,6 +185,8 @@ class UltronVoiceClient(discord.VoiceClient):
                     self._last_packet_at.pop(uid_int, None)
                     self._first_packet_at.pop(uid_int, None)
                     self._decoders.pop(uid_int, None)
+                    for ssrc_k in [k for k, v in self._ssrc_to_user.items() if v == uid_int]:
+                        self._ssrc_to_user.pop(ssrc_k, None)
 
     def clear_user_buffer(self, user_id: int) -> None:
         with self._recv_lock:
@@ -351,6 +353,7 @@ class VoiceTrainingSession:
     sample_transcripts: list[str] = field(default_factory=list)
     total_audio_seconds: float = 0.0
     prompt_ready_at: float = 0.0
+    created_at: float = field(default_factory=time.monotonic)
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
 
 
@@ -398,10 +401,20 @@ class VoiceManager:
             for guild in self.bot.guilds
         )
 
+    def _get_active_training_session(self, guild_id: int) -> VoiceTrainingSession | None:
+        sess = self._training_sessions.get(guild_id)
+        if sess is None:
+            return None
+        if sess.state == "awaiting_consent" and (time.monotonic() - sess.created_at) >= 180.0:
+            self._training_sessions.pop(guild_id, None)
+            logger.info("Solicitud de consentimiento de voz expirada tras 180s en guild %s.", guild_id)
+            return None
+        return sess
+
     def get_pending_training_for_user(self, guild_id: int | None, user_id: int) -> VoiceTrainingSession | None:
         if guild_id is None:
             return None
-        sess = self._training_sessions.get(guild_id)
+        sess = self._get_active_training_session(guild_id)
         if sess and sess.target_user_id == user_id:
             return sess
         return None
@@ -453,6 +466,7 @@ class VoiceManager:
         await vc.disconnect(force=True)
         if not self.has_active_voice_connections():
             await self.voice_cloning.unload_whisper()
+            await self.voice_cloning.unload_xtts()
         return True
 
     async def close_all(self) -> None:
@@ -556,6 +570,13 @@ class VoiceManager:
                 "tiene que entrar también a esta llamada para que pueda escuchar y estudiar su voz."
             )
 
+        existing = self._get_active_training_session(guild.id)
+        if existing is not None:
+            return (
+                f"Ya hay un entrenamiento de voz activo para **{existing.target_display_name}**. "
+                "Termina o di `cancelar` primero."
+            )
+
         sess = VoiceTrainingSession(
             guild_id=guild.id,
             voice_channel_id=voice_channel.id,
@@ -585,7 +606,7 @@ class VoiceManager:
         )
 
     async def confirm_voice_training(self, guild: discord.Guild, member: discord.Member) -> str:
-        sess = self._training_sessions.get(guild.id)
+        sess = self._get_active_training_session(guild.id)
         if sess is None:
             return "No hay ningún entrenamiento de voz pendiente ahora mismo."
         if sess.target_user_id != member.id:
@@ -595,10 +616,23 @@ class VoiceManager:
         await self._begin_guided_recording(sess)
         return f"¡Listo **{member.display_name}**! Empezamos en el canal de voz."
 
-    async def cancel_voice_training(self, guild_id: int, notify: bool = True) -> str:
-        sess = self._training_sessions.pop(guild_id, None)
+    async def cancel_voice_training(
+        self,
+        guild_id: int,
+        requester_id: int | None = None,
+        is_admin: bool = False,
+        notify: bool = True,
+    ) -> str:
+        sess = self._get_active_training_session(guild_id)
         if sess is None:
             return "No había ningún entrenamiento de voz en curso."
+        if (
+            requester_id is not None
+            and not is_admin
+            and requester_id not in (sess.target_user_id, sess.requester_id)
+        ):
+            return f"Solo **{sess.target_display_name}** o quien inició el entrenamiento puede cancelarlo."
+        self._training_sessions.pop(guild_id, None)
         msg = f"Entrenamiento de voz de **{sess.target_display_name}** cancelado."
         if notify:
             await self.speak(guild_id, "Entrenamiento de voz cancelado.", force_default_voice=True)
@@ -767,16 +801,17 @@ class VoiceManager:
             duration_sec,
             None,
         )
-        text_ch_id = bound_text.id if bound_text and hasattr(bound_text, "id") else channel_id
         await asyncio.to_thread(
             database.save_message,
             guild_id,
-            text_ch_id,
+            channel_id,
             member.id,
             member.display_name,
             "user",
             transcript,
             None,
+            parent_channel_id=None,
+            is_thread=False,
         )
 
         norm_tr = intent_router.normalize_text(transcript)
@@ -811,20 +846,49 @@ class VoiceManager:
             return
 
         async with self._reply_locks[guild_id]:
+            allowed_ids: list[int] | None = None
+            if guild is not None:
+                call_humans = [h for h in (humans_in_call or [member]) if isinstance(h, discord.Member)]
+                if call_humans:
+                    common_ids: set[int] | None = None
+                    visible_channels = (
+                        list(getattr(guild, "text_channels", []) or [])
+                        + list(getattr(guild, "threads", []) or [])
+                        + list(getattr(guild, "voice_channels", []) or [])
+                        + list(getattr(guild, "stage_channels", []) or [])
+                    )
+                    for h in call_humans:
+                        h_ids: set[int] = set()
+                        for ch in visible_channels:
+                            try:
+                                perms = ch.permissions_for(h)
+                                if getattr(perms, "view_channel", False) and getattr(
+                                    perms, "read_message_history", True
+                                ):
+                                    h_ids.add(ch.id)
+                            except Exception:
+                                continue
+                        common_ids = h_ids if common_ids is None else (common_ids & h_ids)
+                    if common_ids is not None:
+                        common_ids.add(channel_id)
+                        allowed_ids = sorted(common_ids)
+
             live_ctx = await self.presence.build_live_context_for_llm(
                 guild=guild,
                 participant_ids=[m.id for m in humans_in_call],
                 active_voice_channel_id=channel_id,
+                allowed_channel_ids=set(allowed_ids) if allowed_ids is not None else None,
             )
             bot_uid = self.bot.user.id if self.bot.user else None
             reply_text = await self.llm.generate_reply(
-                channel_id=text_ch_id,
+                channel_id=channel_id,
                 current_user_id=member.id,
-                extra_user_ids=[m.id for m in humans_in_call if m.id != member.id],
+                extra_user_ids=None,
                 bot_user_id=bot_uid,
                 guild_id=guild_id,
                 live_server_context=live_ctx,
                 voice_mode=True,
+                allowed_channel_ids=allowed_ids,
             )
             used_voice = await self.speak(guild_id, reply_text)
             logger.info(
@@ -849,10 +913,12 @@ class VoiceManager:
                 await asyncio.to_thread(
                     database.save_message,
                     guild_id,
-                    text_ch_id,
+                    channel_id,
                     bot_uid,
                     self.bot.user.display_name if self.bot.user else "Ultron",
                     "assistant",
                     reply_text,
                     None,
+                    parent_channel_id=None,
+                    is_thread=False,
                 )

@@ -1,4 +1,5 @@
 import difflib
+import json
 import os
 import re
 import threading
@@ -9,7 +10,8 @@ from typing import Any
 
 import psycopg2
 from dotenv import load_dotenv
-from psycopg2.extras import RealDictCursor, execute_values
+from psycopg2 import sql as pg_sql
+from psycopg2.extras import Json, RealDictCursor, execute_values
 from psycopg2.pool import ThreadedConnectionPool
 
 load_dotenv()
@@ -24,53 +26,84 @@ DEFAULT_SYSTEM_PROMPT = (
 VALID_CHANNEL_MODES = {"always", "spontaneous", "listen", "off"}
 
 _pool: ThreadedConnectionPool | None = None
+_pool_sem: threading.BoundedSemaphore | None = None
 _pool_lock = threading.Lock()
 
 
-def init_pool(minconn: int = 1, maxconn: int = 10) -> ThreadedConnectionPool:
+def init_pool(minconn: int = 2, maxconn: int | None = None) -> ThreadedConnectionPool:
     """Inicializa el pool de conexiones a PostgreSQL si aún no existe."""
-    global _pool
+    global _pool, _pool_sem
     if _pool is not None:
         return _pool
+
+    eff_max = (
+        max(4, int(maxconn))
+        if maxconn is not None
+        else max(12, int(os.getenv("DB_POOL_MAXCONN", "24") or 24))
+    )
+    eff_min = max(1, min(int(minconn), eff_max))
 
     with _pool_lock:
         if _pool is None:
             _pool = ThreadedConnectionPool(
-                minconn=minconn,
-                maxconn=maxconn,
+                minconn=eff_min,
+                maxconn=eff_max,
                 host=os.getenv("DB_HOST", "localhost"),
                 port=int(os.getenv("DB_PORT", "5432")),
                 dbname=os.getenv("DB_NAME", "discord_ai_bot"),
                 user=os.getenv("DB_USER", "postgres"),
                 password=os.getenv("DB_PASSWORD", ""),
+                connect_timeout=10,
+                keepalives=1,
+                keepalives_idle=30,
+                keepalives_interval=10,
+                keepalives_count=3,
                 options="-c client_encoding=UTF8",
             )
+            _pool_sem = threading.BoundedSemaphore(eff_max)
     return _pool
 
 
 def close_pool() -> None:
     """Cierra todas las conexiones activas del pool."""
-    global _pool
+    global _pool, _pool_sem
     with _pool_lock:
         if _pool is not None:
             _pool.closeall()
             _pool = None
+        _pool_sem = None
 
 
 @contextmanager
 def get_conn():
-    """Entrega una conexión del pool con commit/rollback automático."""
+    """Entrega una conexión del pool con control de saturación y commit/rollback automático."""
     pool = init_pool()
-    conn = pool.getconn()
+    sem = _pool_sem
+    if sem is not None:
+        sem.acquire()
+    conn = None
     try:
+        conn = pool.getconn()
+        if conn.closed:
+            pool.putconn(conn, close=True)
+            conn = pool.getconn()
+        try:
+            with conn.cursor() as chk:
+                chk.execute("SELECT 1;")
+        except psycopg2.Error:
+            pool.putconn(conn, close=True)
+            conn = pool.getconn()
         yield conn
         conn.commit()
     except Exception:
-        if not conn.closed:
+        if conn is not None and not conn.closed:
             conn.rollback()
         raise
     finally:
-        pool.putconn(conn, close=bool(conn.closed))
+        if conn is not None:
+            pool.putconn(conn, close=bool(conn.closed))
+        if sem is not None:
+            sem.release()
 
 
 def upsert_user(discord_user_id: int, username: str, display_name: str) -> None:
@@ -143,15 +176,20 @@ def save_message(
     content: str,
     discord_message_id: int | None = None,
     created_at: datetime | None = None,
+    reply_to_message_id: int | None = None,
+    parent_channel_id: int | None = None,
+    is_thread: bool = False,
+    edited_at: datetime | None = None,
 ) -> int | None:
     """Guarda un mensaje en PostgreSQL evitando duplicados si trae discord_message_id."""
     if discord_message_id is not None:
         sql = """
             INSERT INTO messages (
                 guild_id, channel_id, discord_user_id, username, role, content,
-                discord_message_id, created_at
+                discord_message_id, created_at, reply_to_message_id, parent_channel_id,
+                is_thread, edited_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))
+            VALUES (%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()), %s, %s, %s, %s)
             ON CONFLICT (discord_message_id) WHERE discord_message_id IS NOT NULL
             DO NOTHING
             RETURNING id;
@@ -165,13 +203,18 @@ def save_message(
             content,
             discord_message_id,
             created_at,
+            reply_to_message_id,
+            parent_channel_id,
+            bool(is_thread),
+            edited_at,
         )
     else:
         sql = """
             INSERT INTO messages (
-                guild_id, channel_id, discord_user_id, username, role, content, created_at
+                guild_id, channel_id, discord_user_id, username, role, content,
+                created_at, reply_to_message_id, parent_channel_id, is_thread, edited_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))
+            VALUES (%s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()), %s, %s, %s, %s)
             RETURNING id;
         """
         params = (
@@ -182,6 +225,10 @@ def save_message(
             role,
             content,
             created_at,
+            reply_to_message_id,
+            parent_channel_id,
+            bool(is_thread),
+            edited_at,
         )
 
     with get_conn() as conn:
@@ -206,13 +253,16 @@ def save_historical_messages_batch(rows: list[dict[str, Any]]) -> int:
             r["content"],
             r.get("discord_message_id"),
             r.get("created_at"),
+            r.get("reply_to_message_id"),
+            r.get("parent_channel_id"),
+            bool(r.get("is_thread", False)),
         )
         for r in rows
     ]
     sql = """
         INSERT INTO messages (
             guild_id, channel_id, discord_user_id, username, role, content,
-            discord_message_id, created_at
+            discord_message_id, created_at, reply_to_message_id, parent_channel_id, is_thread
         )
         VALUES %s
         ON CONFLICT (discord_message_id) WHERE discord_message_id IS NOT NULL
@@ -225,18 +275,58 @@ def save_historical_messages_batch(rows: list[dict[str, Any]]) -> int:
                 cur,
                 sql,
                 values,
-                template="(%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()))",
+                template="(%s, %s, %s, %s, %s, %s, %s, COALESCE(%s, NOW()), %s, %s, %s)",
                 page_size=200,
                 fetch=True,
             )
     return len(inserted)
 
 
+def update_message_content(
+    discord_message_id: int,
+    new_content: str,
+    edited_at: datetime | None = None,
+) -> bool:
+    """Actualiza el contenido de un mensaje editado en Discord sin perder el registro original."""
+    clean = (new_content or "").strip()
+    if not clean:
+        return False
+    sql = """
+        UPDATE messages
+        SET content = %s,
+            edited_at = COALESCE(%s, NOW())
+        WHERE discord_message_id = %s
+          AND content IS DISTINCT FROM %s;
+    """
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql, (clean, edited_at, int(discord_message_id), clean))
+            return cur.rowcount > 0
+
+
+def get_message_by_discord_id(discord_message_id: int) -> dict[str, Any] | None:
+    """Recupera un mensaje específico por su discord_message_id."""
+    sql = """
+        SELECT id, guild_id, channel_id, discord_user_id, username, role, content,
+               discord_message_id, reply_to_message_id, parent_channel_id, is_thread,
+               created_at, edited_at
+        FROM messages
+        WHERE discord_message_id = %s
+        LIMIT 1;
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, (int(discord_message_id),))
+            row = cur.fetchone()
+    return dict(row) if row else None
+
+
 def get_recent_messages(channel_id: int, limit: int = 20) -> list[dict[str, Any]]:
     """Devuelve los últimos `limit` mensajes de un canal en orden cronológico."""
     sql = """
         SELECT id, guild_id, channel_id, discord_user_id, username, role, content,
-               discord_message_id, created_at
+               discord_message_id, reply_to_message_id, parent_channel_id, is_thread,
+               created_at, edited_at
         FROM messages
         WHERE channel_id = %s
         ORDER BY created_at DESC, id DESC
@@ -248,6 +338,215 @@ def get_recent_messages(channel_id: int, limit: int = 20) -> list[dict[str, Any]
             rows = cur.fetchall()
 
     return [dict(row) for row in reversed(rows)]
+
+
+_SPANISH_FTS_STOPWORDS = frozenset({
+    "de", "la", "el", "en", "que", "un", "una", "unos", "unas", "por", "con",
+    "para", "como", "los", "las", "del", "al", "se", "lo", "me", "te", "le",
+    "les", "nos", "es", "son", "fue", "era", "muy", "mas", "pero", "si", "no",
+    "yo", "tu", "su", "sus", "mi", "mis", "ya", "ni", "o", "u", "y", "a",
+    "ultron", "quien", "cual", "cuando", "donde", "como", "sobre", "algo",
+    "esto", "eso", "esta", "este", "ese", "esa", "aqui", "alla", "ser", "hay",
+    "tiene", "tengo", "tienes", "hacer", "hizo", "dijo", "dice", "vez", "hoy",
+})
+
+
+def _build_spanish_or_tsquery(query_text: str, max_terms: int = 12) -> str:
+    """Construye una consulta to_tsquery segura con OR para aprovechar índices GIN en lenguaje natural."""
+    nfkd = unicodedata.normalize("NFKD", (query_text or "").lower())
+    plain = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    tokens = re.findall(r"[a-z0-9ñ]{2,}", plain)
+    filtered: list[str] = []
+    seen: set[str] = set()
+    for tok in tokens:
+        if tok in _SPANISH_FTS_STOPWORDS:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            filtered.append(tok)
+            if len(filtered) >= max_terms:
+                break
+    if not filtered:
+        # Fallback to any valid >=2-char tokens if everything was stopwords
+        for tok in tokens:
+            if tok not in seen:
+                seen.add(tok)
+                filtered.append(tok)
+                if len(filtered) >= 6:
+                    break
+    return " | ".join(filtered)
+
+
+def _build_channel_privacy_clause(
+    col_guild: str,
+    col_chan: str,
+    channel_id: int | None,
+    guild_id: int | None,
+    allowed_channel_ids: list[int] | None = None,
+    col_parent: str | None = None,
+    allow_null_channel: bool = False,
+) -> tuple[str, list[Any]]:
+    """Construye cláusula SQL estricta que impide fugas entre servidores y canales privados."""
+    if guild_id is None:
+        if channel_id is not None:
+            return f"{col_chan} = %s", [int(channel_id)]
+        return "FALSE", []
+
+    if allowed_channel_ids is not None:
+        clean_allowed = list({int(c) for c in allowed_channel_ids if c is not None})
+        if not clean_allowed:
+            if channel_id is not None:
+                clean_allowed = [int(channel_id)]
+            else:
+                return "FALSE", []
+        if col_parent:
+            chan_cond = f"({col_chan} = ANY(%s) OR {col_parent} = ANY(%s))"
+            chan_params: list[Any] = [clean_allowed, clean_allowed]
+        elif allow_null_channel:
+            chan_cond = f"({col_chan} IS NULL OR {col_chan} = ANY(%s))"
+            chan_params = [clean_allowed]
+        else:
+            chan_cond = f"{col_chan} = ANY(%s)"
+            chan_params = [clean_allowed]
+        return f"({col_guild} = %s AND {chan_cond})", [int(guild_id)] + chan_params
+
+    return f"{col_guild} = %s", [int(guild_id)]
+
+
+def search_messages_history(
+    guild_id: int | None,
+    channel_id: int | None,
+    query_text: str = "",
+    *,
+    allowed_channel_ids: list[int] | None = None,
+    user_ids: list[int] | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Busca en mensajes históricos originales vía índice GIN FTS y filtros cronológicos/de usuario."""
+    scope_sql, params = _build_channel_privacy_clause(
+        "guild_id",
+        "channel_id",
+        channel_id,
+        guild_id,
+        allowed_channel_ids=allowed_channel_ids,
+        col_parent="parent_channel_id",
+    )
+    if scope_sql == "FALSE":
+        return []
+
+    conds = [scope_sql, "role = 'user'"]
+    or_tsq = _build_spanish_or_tsquery(query_text)
+    rank_expr = "0.0::real"
+
+    clean_uids = [int(u) for u in (user_ids or []) if u is not None]
+    if clean_uids:
+        conds.append("discord_user_id = ANY(%s)")
+        params.append(clean_uids)
+    if start_time is not None:
+        conds.append("created_at >= %s")
+        params.append(start_time)
+    if end_time is not None:
+        conds.append("created_at <= %s")
+        params.append(end_time)
+
+    if or_tsq:
+        conds.append("to_tsvector('spanish', COALESCE(content, '')) @@ to_tsquery('spanish', %s)")
+        params.append(or_tsq)
+        rank_expr = "ts_rank_cd(to_tsvector('spanish', COALESCE(content, '')), to_tsquery('spanish', %s))"
+        select_params: list[Any] = [or_tsq]
+        order_by = "fts_rank DESC, created_at DESC, id DESC"
+    elif start_time is not None or end_time is not None or clean_uids:
+        select_params = []
+        order_by = "created_at DESC, id DESC"
+    else:
+        return []
+
+    # Do not inject exact messages from the last 10 minutes of the current channel (already in recent window)
+    sql = f"""
+        SELECT id, guild_id, channel_id, discord_user_id, username, role, content,
+               discord_message_id, reply_to_message_id, is_thread, created_at,
+               {rank_expr} AS fts_rank
+        FROM messages
+        WHERE {' AND '.join(conds)}
+        ORDER BY {order_by}
+        LIMIT %s;
+    """
+    final_params = select_params + params + [max(1, min(30, int(limit)))]
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, final_params)
+            return [dict(r) for r in cur.fetchall()]
+
+
+def search_messages_between_users(
+    guild_id: int | None,
+    user_id_a: int,
+    user_id_b: int,
+    *,
+    channel_id: int | None = None,
+    allowed_channel_ids: list[int] | None = None,
+    limit: int = 12,
+) -> list[dict[str, Any]]:
+    """Recupera interacciones históricas cercanas entre dos miembros respetando permisos de canal."""
+    scope_sql, params = _build_channel_privacy_clause(
+        "m1.guild_id",
+        "m1.channel_id",
+        channel_id,
+        guild_id,
+        allowed_channel_ids=allowed_channel_ids,
+        col_parent="m1.parent_channel_id",
+    )
+    if scope_sql == "FALSE":
+        return []
+
+    sql = f"""
+        SELECT DISTINCT ON (m1.id)
+               m1.id, m1.channel_id, m1.discord_user_id, m1.username, m1.content,
+               m1.discord_message_id, m1.reply_to_message_id, m1.created_at
+        FROM messages m1
+        JOIN messages m2
+          ON m2.channel_id = m1.channel_id
+         AND m2.discord_user_id = %s
+         AND m2.role = 'user'
+         AND ABS(EXTRACT(EPOCH FROM (m1.created_at - m2.created_at))) <= 600
+        WHERE {scope_sql}
+          AND m1.discord_user_id = %s
+          AND m1.role = 'user'
+        ORDER BY m1.id DESC
+        LIMIT %s;
+    """
+    exec_params: list[Any] = [int(user_id_b)] + params + [int(user_id_a), max(2, min(20, int(limit) // 2))]
+    # Also fetch B's turns near A
+    sql_rev = f"""
+        SELECT DISTINCT ON (m1.id)
+               m1.id, m1.channel_id, m1.discord_user_id, m1.username, m1.content,
+               m1.discord_message_id, m1.reply_to_message_id, m1.created_at
+        FROM messages m1
+        JOIN messages m2
+          ON m2.channel_id = m1.channel_id
+         AND m2.discord_user_id = %s
+         AND m2.role = 'user'
+         AND ABS(EXTRACT(EPOCH FROM (m1.created_at - m2.created_at))) <= 600
+        WHERE {scope_sql}
+          AND m1.discord_user_id = %s
+          AND m1.role = 'user'
+        ORDER BY m1.id DESC
+        LIMIT %s;
+    """
+    rev_params: list[Any] = [int(user_id_a)] + params + [int(user_id_b), max(2, min(20, int(limit) // 2))]
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, exec_params)
+            rows_a = [dict(r) for r in cur.fetchall()]
+            cur.execute(sql_rev, rev_params)
+            rows_b = [dict(r) for r in cur.fetchall()]
+
+    combined = {int(r["id"]): r for r in rows_a + rows_b}
+    ordered = sorted(combined.values(), key=lambda x: (x.get("created_at") or datetime.min, int(x["id"])))
+    return ordered[-max(2, int(limit)):]
 
 
 def get_channel_messages_after(
@@ -327,12 +626,16 @@ def count_human_messages_since_last_bot(channel_id: int) -> int:
 
 
 def clear_channel_messages(channel_id: int) -> int:
-    """Borra únicamente el historial reciente de un canal sin tocar user_facts."""
-    sql = "DELETE FROM messages WHERE channel_id = %s;"
+    """Borra únicamente el historial reciente de un canal y reinicia su puntero sin tocar user_facts."""
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(sql, (channel_id,))
-            return cur.rowcount
+            cur.execute("DELETE FROM messages WHERE channel_id = %s;", (channel_id,))
+            deleted = cur.rowcount
+            cur.execute(
+                "UPDATE channel_profiles SET last_consolidated_message_id = 0, last_fetched_discord_message_id = 0 WHERE channel_id = %s;",
+                (channel_id,),
+            )
+            return deleted
 
 
 def normalize_fact(text: str) -> str:
@@ -341,12 +644,29 @@ def normalize_fact(text: str) -> str:
     return cleaned.strip(" .,:;!?¡¿\"'")
 
 
+_NEGATION_FACT_RE = re.compile(
+    r"\b(?:no|nunca|jamas|jamás|tampoco|ningun|ningún|ninguna|ninguno|ni|dejo de|dejó de|ya no)\b",
+    re.IGNORECASE,
+)
+
+
+def _has_negation(text: str) -> bool:
+    return bool(_NEGATION_FACT_RE.search(text or ""))
+
+
+def _strip_negation(text_norm: str) -> str:
+    return re.sub(r"\b(?:ya\s+no|dejo\s+de|dejó\s+de|no|nunca|jamas|jamás|tampoco)\b", " ", text_norm or "").strip()
+
+
 def _is_duplicate_fact(candidate_norm: str, existing_norms: list[str], threshold: float = 0.85) -> bool:
+    cand_neg = _has_negation(candidate_norm)
     for existing in existing_norms:
         if not existing:
             continue
         if candidate_norm == existing:
             return True
+        if cand_neg != _has_negation(existing):
+            continue
         shorter, longer = (
             (candidate_norm, existing)
             if len(candidate_norm) <= len(existing)
@@ -363,8 +683,16 @@ def add_user_fact(
     discord_user_id: int,
     fact: str,
     source: str = "auto",
+    *,
+    guild_id: int | None = None,
+    channel_id: int | None = None,
+    status: str | None = None,
+    confidence: float | None = None,
+    asserted_by_user_id: int | None = None,
+    source_message_id: int | None = None,
+    valid_until: datetime | None = None,
 ) -> int | None:
-    """Guarda un dato permanente del usuario si no existe uno equivalente."""
+    """Guarda un dato del usuario con estado epistémico (confirmed/unverified/rumor) y sin borrar contradicciones previas."""
     clean_fact = re.sub(r"\s+", " ", fact).strip()
     if not clean_fact:
         return None
@@ -373,64 +701,165 @@ def add_user_fact(
     if not candidate_norm:
         return None
 
+    clean_src = (source or "auto").strip().lower()[:30] or "auto"
+    if status is not None:
+        eff_status = status.strip().lower()[:24] or "unverified"
+    elif clean_src in ("manual", "correction"):
+        eff_status = "confirmed"
+    else:
+        eff_status = "unverified"
+
+    if confidence is not None:
+        eff_conf = max(0.0, min(1.0, float(confidence)))
+    elif eff_status == "confirmed":
+        eff_conf = 0.95
+    elif eff_status == "rumor":
+        eff_conf = 0.45
+    elif clean_src == "history":
+        eff_conf = 0.70
+    else:
+        eff_conf = 0.65
+
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute(
-                "SELECT fact FROM user_facts WHERE discord_user_id = %s;",
-                (discord_user_id,),
+                """
+                INSERT INTO users (discord_user_id, username, display_name, first_seen, last_seen)
+                VALUES (%s, %s, %s, NOW(), NOW())
+                ON CONFLICT (discord_user_id) DO NOTHING;
+                """,
+                (int(discord_user_id), f"user_{int(discord_user_id)}", f"User {int(discord_user_id)}"),
             )
-            existing_norms = [normalize_fact(row[0]) for row in cur.fetchall()]
+            cur.execute(
+                """
+                SELECT id, fact, status
+                FROM user_facts
+                WHERE discord_user_id = %s
+                  AND status <> 'superseded'
+                  AND (valid_until IS NULL OR valid_until > NOW());
+                """,
+                (int(discord_user_id),),
+            )
+            active_rows = cur.fetchall()
+            existing_norms = [normalize_fact(row[1]) for row in active_rows]
             if _is_duplicate_fact(candidate_norm, existing_norms):
                 return None
 
             cur.execute(
                 """
-                INSERT INTO user_facts (discord_user_id, fact, source)
-                VALUES (%s, %s, %s)
+                INSERT INTO user_facts (
+                    discord_user_id, fact, source, guild_id, channel_id, status,
+                    confidence, asserted_by_user_id, source_message_id, valid_until
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id;
                 """,
-                (discord_user_id, clean_fact, source),
+                (
+                    int(discord_user_id),
+                    clean_fact,
+                    clean_src,
+                    guild_id,
+                    channel_id,
+                    eff_status,
+                    eff_conf,
+                    asserted_by_user_id,
+                    source_message_id,
+                    valid_until,
+                ),
             )
-            row = cur.fetchone()
-            return int(row[0])
+            new_id = int(cur.fetchone()[0])
+
+            # Solo un hecho confirmado marca como obsoleta una afirmación de polaridad opuesta
+            if eff_status == "confirmed":
+                cand_neg = _has_negation(candidate_norm)
+                cand_stem = re.sub(r"\s+", " ", _strip_negation(candidate_norm))
+                supersede_ids: list[int] = []
+                for old_id, old_fact, old_status in active_rows:
+                    old_norm = normalize_fact(old_fact)
+                    if _has_negation(old_norm) == cand_neg:
+                        continue
+                    old_stem = re.sub(r"\s+", " ", _strip_negation(old_norm))
+                    if len(cand_stem) >= 6 and len(old_stem) >= 6:
+                        ratio = difflib.SequenceMatcher(None, cand_stem, old_stem).ratio()
+                        if ratio >= 0.72 or cand_stem in old_stem or old_stem in cand_stem:
+                            supersede_ids.append(int(old_id))
+                if supersede_ids:
+                    cur.execute(
+                        "UPDATE user_facts SET status = 'superseded', superseded_by = %s WHERE id = ANY(%s);",
+                        (new_id, supersede_ids),
+                    )
+
+            return new_id
 
 
 def get_user_facts(discord_user_id: int) -> list[dict[str, Any]]:
-    """Lista los hechos guardados para un usuario en orden de creación."""
+    """Lista los hechos activos guardados para un usuario en orden de creación."""
     sql = """
-        SELECT id, discord_user_id, fact, source, created_at
+        SELECT id, discord_user_id, fact, source, status, confidence, guild_id,
+               channel_id, asserted_by_user_id, source_message_id, valid_until, created_at
         FROM user_facts
         WHERE discord_user_id = %s
+          AND status <> 'superseded'
+          AND (valid_until IS NULL OR valid_until > NOW())
         ORDER BY id ASC;
     """
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, (discord_user_id,))
+            cur.execute(sql, (int(discord_user_id),))
             return [dict(row) for row in cur.fetchall()]
 
 
-def get_facts_for_users(user_ids: list[int]) -> dict[int, list[dict[str, Any]]]:
-    """Obtiene los hechos de varios usuarios junto con su nombre para el contexto."""
+def get_facts_for_users(
+    user_ids: list[int],
+    guild_id: int | None = None,
+    allowed_channel_ids: list[int] | None = None,
+) -> dict[int, list[dict[str, Any]]]:
+    """Obtiene hechos vigentes de varios usuarios respetando aislamiento de servidor y canales."""
     unique_ids = list({int(uid) for uid in user_ids if uid is not None})
     if not unique_ids:
         return {}
 
-    sql = """
+    conds = [
+        "uf.discord_user_id = ANY(%s)",
+        "uf.status <> 'superseded'",
+        "(uf.valid_until IS NULL OR uf.valid_until > NOW())",
+    ]
+    params: list[Any] = [unique_ids]
+    if guild_id is not None:
+        conds.append("(uf.guild_id IS NULL OR uf.guild_id = %s)")
+        params.append(int(guild_id))
+        if allowed_channel_ids is not None:
+            clean_allowed = [int(c) for c in allowed_channel_ids if c is not None]
+            if clean_allowed:
+                conds.append("(uf.channel_id IS NULL OR uf.channel_id = ANY(%s))")
+                params.append(clean_allowed)
+            else:
+                conds.append("uf.channel_id IS NULL")
+    else:
+        conds.append("uf.guild_id IS NULL")
+
+    sql = f"""
         SELECT uf.id,
                uf.discord_user_id,
                uf.fact,
                uf.source,
+               uf.status,
+               uf.confidence,
+               uf.guild_id,
+               uf.channel_id,
+               uf.source_message_id,
+               uf.valid_until,
                uf.created_at,
                u.username,
                u.display_name
         FROM user_facts uf
         JOIN users u ON u.discord_user_id = uf.discord_user_id
-        WHERE uf.discord_user_id = ANY(%s)
+        WHERE {' AND '.join(conds)}
         ORDER BY uf.discord_user_id ASC, uf.id ASC;
     """
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, (unique_ids,))
+            cur.execute(sql, params)
             rows = cur.fetchall()
 
     grouped: dict[int, list[dict[str, Any]]] = {}
@@ -703,15 +1132,19 @@ def save_memory_episode(
     key_points: str | None,
     embedding: bytes | None,
     embedding_dim: int | None,
+    parent_channel_id: int | None = None,
 ) -> int:
-    """Guarda un episodio consolidado del historial en memory_episodes."""
+    """Guarda un episodio consolidado del historial evitando duplicar el mismo rango de mensajes."""
     sql = """
         INSERT INTO memory_episodes (
-            guild_id, channel_id, channel_name, start_message_id, end_message_id,
+            guild_id, channel_id, parent_channel_id, channel_name, start_message_id, end_message_id,
             start_time, end_time, message_count, participants, topic, summary,
             key_points, embedding, embedding_dim
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+        ON CONFLICT (channel_id, start_message_id, end_message_id)
+            WHERE start_message_id IS NOT NULL AND end_message_id IS NOT NULL
+        DO NOTHING
         RETURNING id;
     """
     with get_conn() as conn:
@@ -721,6 +1154,7 @@ def save_memory_episode(
                 (
                     guild_id,
                     channel_id,
+                    parent_channel_id,
                     channel_name,
                     start_message_id,
                     end_message_id,
@@ -735,7 +1169,22 @@ def save_memory_episode(
                     embedding_dim,
                 ),
             )
-            return int(cur.fetchone()[0])
+            row = cur.fetchone()
+            if row:
+                return int(row[0])
+            if start_message_id is not None and end_message_id is not None:
+                cur.execute(
+                    """
+                    SELECT id FROM memory_episodes
+                    WHERE channel_id = %s AND start_message_id = %s AND end_message_id = %s
+                    LIMIT 1;
+                    """,
+                    (channel_id, start_message_id, end_message_id),
+                )
+                existing = cur.fetchone()
+                if existing:
+                    return int(existing[0])
+    return 0
 
 
 def get_channel_episodes(
@@ -769,42 +1218,79 @@ def get_episodes_for_search(
     channel_id: int,
     guild_id: int | None = None,
     query_text: str = "",
+    allowed_channel_ids: list[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Obtiene episodios candidatos con ranking léxico FTS en español y vector BYTEA."""
-    clean_query = re.sub(r"\s+", " ", query_text or "").strip()
-    if guild_id is not None:
-        scope_clause = "(channel_id = %s OR guild_id = %s)"
-        scope_params: list[Any] = [channel_id, guild_id]
-    else:
-        scope_clause = "channel_id = %s"
-        scope_params = [channel_id]
+    """Obtiene episodios candidatos combinando coincidencias GIN FTS en toda la historia + pool reciente."""
+    scope_sql, scope_params = _build_channel_privacy_clause(
+        "guild_id",
+        "channel_id",
+        channel_id,
+        guild_id,
+        allowed_channel_ids=allowed_channel_ids,
+        col_parent="parent_channel_id",
+    )
+    if scope_sql == "FALSE":
+        return []
 
-    if clean_query:
+    or_tsq = _build_spanish_or_tsquery(query_text)
+    if or_tsq:
         sql = f"""
-            SELECT id, guild_id, channel_id, channel_name, start_time, end_time,
-                   message_count, participants, topic, summary, key_points,
-                   embedding, embedding_dim,
-                   ts_rank(
-                       to_tsvector(
-                           'spanish',
-                           COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_points, '')
-                       ),
-                       plainto_tsquery('spanish', %s)
-                   ) AS fts_rank
-            FROM memory_episodes
-            WHERE {scope_clause}
-            ORDER BY end_time DESC NULLS LAST, id DESC
-            LIMIT 400;
+            WITH lexical_hits AS (
+                SELECT id, guild_id, channel_id, channel_name, start_message_id, end_message_id,
+                       start_time, end_time, message_count, participants, topic, summary, key_points,
+                       embedding, embedding_dim,
+                       ts_rank_cd(
+                           to_tsvector(
+                               'spanish',
+                               COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_points, '')
+                           ),
+                           to_tsquery('spanish', %s)
+                       ) AS fts_rank
+                FROM memory_episodes
+                WHERE {scope_sql}
+                  AND to_tsvector(
+                          'spanish',
+                          COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_points, '')
+                      ) @@ to_tsquery('spanish', %s)
+                ORDER BY fts_rank DESC, end_time DESC NULLS LAST, id DESC
+                LIMIT 120
+            ),
+            recent_pool AS (
+                SELECT id, guild_id, channel_id, channel_name, start_message_id, end_message_id,
+                       start_time, end_time, message_count, participants, topic, summary, key_points,
+                       embedding, embedding_dim,
+                       ts_rank_cd(
+                           to_tsvector(
+                               'spanish',
+                               COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_points, '')
+                           ),
+                           to_tsquery('spanish', %s)
+                       ) AS fts_rank
+                FROM memory_episodes
+                WHERE {scope_sql}
+                ORDER BY end_time DESC NULLS LAST, id DESC
+                LIMIT 220
+            ),
+            merged AS (
+                SELECT * FROM lexical_hits
+                UNION ALL
+                SELECT * FROM recent_pool
+            )
+            SELECT DISTINCT ON (id)
+                   id, guild_id, channel_id, channel_name, start_message_id, end_message_id,
+                   start_time, end_time, message_count, participants, topic, summary, key_points,
+                   embedding, embedding_dim, fts_rank
+            FROM merged
+            ORDER BY id, fts_rank DESC;
         """
-        params = [clean_query] + scope_params
+        params: list[Any] = [or_tsq] + scope_params + [or_tsq, or_tsq] + scope_params
     else:
         sql = f"""
-            SELECT id, guild_id, channel_id, channel_name, start_time, end_time,
-                   message_count, participants, topic, summary, key_points,
-                   embedding, embedding_dim,
-                   0.0 AS fts_rank
+            SELECT id, guild_id, channel_id, channel_name, start_message_id, end_message_id,
+                   start_time, end_time, message_count, participants, topic, summary, key_points,
+                   embedding, embedding_dim, 0.0::real AS fts_rank
             FROM memory_episodes
-            WHERE {scope_clause}
+            WHERE {scope_sql}
             ORDER BY end_time DESC NULLS LAST, id DESC
             LIMIT 100;
         """
@@ -824,6 +1310,50 @@ def get_episodes_for_search(
     return results
 
 
+def get_episodes_by_time_range(
+    guild_id: int | None,
+    channel_id: int | None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    *,
+    allowed_channel_ids: list[int] | None = None,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Recupera episodios que cubren un rango temporal específico respetando permisos de canal."""
+    scope_sql, params = _build_channel_privacy_clause(
+        "guild_id",
+        "channel_id",
+        channel_id,
+        guild_id,
+        allowed_channel_ids=allowed_channel_ids,
+        col_parent="parent_channel_id",
+    )
+    if scope_sql == "FALSE":
+        return []
+
+    conds = [scope_sql]
+    if start_time is not None:
+        conds.append("COALESCE(end_time, start_time, created_at) >= %s")
+        params.append(start_time)
+    if end_time is not None:
+        conds.append("COALESCE(start_time, end_time, created_at) <= %s")
+        params.append(end_time)
+
+    sql = f"""
+        SELECT id, guild_id, channel_id, channel_name, start_message_id, end_message_id,
+               start_time, end_time, message_count, participants, topic, summary, key_points
+        FROM memory_episodes
+        WHERE {' AND '.join(conds)}
+        ORDER BY COALESCE(end_time, created_at) DESC, id DESC
+        LIMIT %s;
+    """
+    params.append(max(1, min(20, int(limit))))
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()]
+
+
 def add_server_lore(
     guild_id: int | None,
     channel_id: int | None,
@@ -833,6 +1363,11 @@ def add_server_lore(
     source: str = "auto",
     embedding: bytes | None = None,
     embedding_dim: int | None = None,
+    *,
+    status: str | None = None,
+    confidence: float | None = None,
+    event_time: datetime | None = None,
+    source_message_id: int | None = None,
 ) -> int | None:
     """Guarda un chiste interno, apodo o tradición en server_lore evitando duplicados."""
     clean_title = re.sub(r"\s+", " ", title).strip()
@@ -840,6 +1375,10 @@ def add_server_lore(
     clean_cat = re.sub(r"\s+", " ", category or "general").strip().lower()[:40] or "general"
     if not clean_title or not clean_desc:
         return None
+
+    clean_src = (source or "auto").strip().lower()[:30] or "auto"
+    eff_status = (status or ("confirmed" if clean_src == "manual" else "unverified")).strip().lower()[:24]
+    eff_conf = float(confidence) if confidence is not None else (0.95 if eff_status == "confirmed" else 0.70)
 
     title_norm = normalize_fact(clean_title)
     full_norm = normalize_fact(f"{clean_title} {clean_desc}")
@@ -868,9 +1407,9 @@ def add_server_lore(
                 """
                 INSERT INTO server_lore (
                     guild_id, channel_id, category, title, description,
-                    source, embedding, embedding_dim
+                    source, status, confidence, event_time, source_message_id, embedding, embedding_dim
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 RETURNING id;
                 """,
                 (
@@ -879,7 +1418,11 @@ def add_server_lore(
                     clean_cat,
                     clean_title,
                     clean_desc,
-                    source,
+                    clean_src,
+                    eff_status,
+                    eff_conf,
+                    event_time,
+                    source_message_id,
                     psycopg2.Binary(embedding) if embedding is not None else None,
                     embedding_dim,
                 ),
@@ -887,26 +1430,32 @@ def add_server_lore(
             return int(cur.fetchone()[0])
 
 
-def get_server_lore(guild_id: int | None, limit: int = 50) -> list[dict[str, Any]]:
-    """Lista la cultura/lore guardado del servidor."""
-    if guild_id is not None:
-        sql = """
-            SELECT id, guild_id, channel_id, category, title, description, source, created_at
-            FROM server_lore
-            WHERE guild_id = %s
-            ORDER BY id ASC
-            LIMIT %s;
-        """
-        params: tuple[Any, ...] = (guild_id, limit)
-    else:
-        sql = """
-            SELECT id, guild_id, channel_id, category, title, description, source, created_at
-            FROM server_lore
-            WHERE guild_id IS NULL
-            ORDER BY id ASC
-            LIMIT %s;
-        """
-        params = (limit,)
+def get_server_lore(
+    guild_id: int | None,
+    limit: int = 50,
+    channel_id: int | None = None,
+    allowed_channel_ids: list[int] | None = None,
+) -> list[dict[str, Any]]:
+    """Lista la cultura/lore guardado del servidor respetando permisos de canal."""
+    scope_sql, params = _build_channel_privacy_clause(
+        "guild_id",
+        "channel_id",
+        channel_id,
+        guild_id,
+        allowed_channel_ids=allowed_channel_ids,
+        allow_null_channel=True,
+    )
+    if scope_sql == "FALSE":
+        return []
+    sql = f"""
+        SELECT id, guild_id, channel_id, category, title, description, source,
+               status, confidence, event_time, created_at
+        FROM server_lore
+        WHERE {scope_sql}
+        ORDER BY id ASC
+        LIMIT %s;
+    """
+    params.append(int(limit))
 
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -917,33 +1466,68 @@ def get_server_lore(guild_id: int | None, limit: int = 50) -> list[dict[str, Any
 def get_lore_for_search(
     guild_id: int | None,
     query_text: str = "",
+    channel_id: int | None = None,
+    allowed_channel_ids: list[int] | None = None,
 ) -> list[dict[str, Any]]:
-    """Obtiene registros de server_lore con ranking FTS en español y vector BYTEA."""
-    clean_query = re.sub(r"\s+", " ", query_text or "").strip()
-    scope_clause = "guild_id = %s" if guild_id is not None else "guild_id IS NULL"
-    scope_params: list[Any] = [guild_id] if guild_id is not None else []
+    """Obtiene registros de server_lore combinando GIN FTS en toda la historia + pool reciente y privacidad."""
+    scope_sql, scope_params = _build_channel_privacy_clause(
+        "guild_id",
+        "channel_id",
+        channel_id,
+        guild_id,
+        allowed_channel_ids=allowed_channel_ids,
+        allow_null_channel=True,
+    )
+    if scope_sql == "FALSE":
+        return []
 
-    if clean_query:
+    or_tsq = _build_spanish_or_tsquery(query_text)
+    if or_tsq:
         sql = f"""
-            SELECT id, guild_id, channel_id, category, title, description, source,
-                   embedding, embedding_dim, created_at,
-                   ts_rank(
-                       to_tsvector('spanish', COALESCE(title, '') || ' ' || COALESCE(description, '')),
-                       plainto_tsquery('spanish', %s)
-                   ) AS fts_rank
-            FROM server_lore
-            WHERE {scope_clause}
-            ORDER BY created_at DESC, id DESC
-            LIMIT 200;
+            WITH lexical_hits AS (
+                SELECT id, guild_id, channel_id, category, title, description, source,
+                       status, confidence, event_time, embedding, embedding_dim, created_at,
+                       ts_rank_cd(
+                           to_tsvector('spanish', COALESCE(title, '') || ' ' || COALESCE(description, '')),
+                           to_tsquery('spanish', %s)
+                       ) AS fts_rank
+                FROM server_lore
+                WHERE {scope_sql}
+                  AND to_tsvector('spanish', COALESCE(title, '') || ' ' || COALESCE(description, '')) @@ to_tsquery('spanish', %s)
+                ORDER BY fts_rank DESC, created_at DESC, id DESC
+                LIMIT 100
+            ),
+            recent_pool AS (
+                SELECT id, guild_id, channel_id, category, title, description, source,
+                       status, confidence, event_time, embedding, embedding_dim, created_at,
+                       ts_rank_cd(
+                           to_tsvector('spanish', COALESCE(title, '') || ' ' || COALESCE(description, '')),
+                           to_tsquery('spanish', %s)
+                       ) AS fts_rank
+                FROM server_lore
+                WHERE {scope_sql}
+                ORDER BY created_at DESC, id DESC
+                LIMIT 140
+            ),
+            merged AS (
+                SELECT * FROM lexical_hits
+                UNION ALL
+                SELECT * FROM recent_pool
+            )
+            SELECT DISTINCT ON (id)
+                   id, guild_id, channel_id, category, title, description, source,
+                   status, confidence, event_time, embedding, embedding_dim, created_at, fts_rank
+            FROM merged
+            ORDER BY id, fts_rank DESC;
         """
-        params = [clean_query] + scope_params
+        params: list[Any] = [or_tsq] + scope_params + [or_tsq, or_tsq] + scope_params
     else:
         sql = f"""
             SELECT id, guild_id, channel_id, category, title, description, source,
-                   embedding, embedding_dim, created_at,
-                   0.0 AS fts_rank
+                   status, confidence, event_time, embedding, embedding_dim, created_at,
+                   0.0::real AS fts_rank
             FROM server_lore
-            WHERE {scope_clause}
+            WHERE {scope_sql}
             ORDER BY created_at DESC, id DESC
             LIMIT 100;
         """
@@ -986,16 +1570,18 @@ def upsert_channel_profile(
     running_jokes: str,
     last_consolidated_message_id: int,
     total_messages_analyzed: int,
+    parent_channel_id: int | None = None,
 ) -> None:
     """Crea o actualiza el resumen panorámico consolidado de un canal."""
     sql = """
         INSERT INTO channel_profiles (
-            channel_id, guild_id, channel_name, overall_summary, main_topics,
+            channel_id, guild_id, parent_channel_id, channel_name, overall_summary, main_topics,
             running_jokes, last_consolidated_message_id, total_messages_analyzed, updated_at
         )
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, NOW())
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, NOW())
         ON CONFLICT (channel_id) DO UPDATE
         SET guild_id = COALESCE(EXCLUDED.guild_id, channel_profiles.guild_id),
+            parent_channel_id = COALESCE(EXCLUDED.parent_channel_id, channel_profiles.parent_channel_id),
             channel_name = COALESCE(EXCLUDED.channel_name, channel_profiles.channel_name),
             overall_summary = EXCLUDED.overall_summary,
             main_topics = EXCLUDED.main_topics,
@@ -1014,6 +1600,7 @@ def upsert_channel_profile(
                 (
                     channel_id,
                     guild_id,
+                    parent_channel_id,
                     channel_name,
                     overall_summary,
                     main_topics,
@@ -1027,7 +1614,7 @@ def upsert_channel_profile(
 def get_channel_profile(channel_id: int) -> dict[str, Any] | None:
     """Devuelve el perfil consolidado del canal si existe."""
     sql = """
-        SELECT channel_id, guild_id, channel_name, overall_summary, main_topics,
+        SELECT channel_id, guild_id, parent_channel_id, channel_name, overall_summary, main_topics,
                running_jokes, last_consolidated_message_id, last_fetched_discord_message_id,
                total_messages_analyzed, updated_at
         FROM channel_profiles
@@ -1045,17 +1632,19 @@ def update_channel_fetch_checkpoint(
     guild_id: int | None,
     channel_name: str | None,
     last_discord_message_id: int,
+    parent_channel_id: int | None = None,
 ) -> None:
     """Guarda el último discord_message_id leído de Discord para reanudar sin empezar de cero."""
     sql = """
         INSERT INTO channel_profiles (
-            channel_id, guild_id, channel_name, overall_summary, main_topics,
+            channel_id, guild_id, parent_channel_id, channel_name, overall_summary, main_topics,
             running_jokes, last_consolidated_message_id, last_fetched_discord_message_id,
             total_messages_analyzed, updated_at
         )
-        VALUES (%s, %s, %s, %s, '', '', 0, %s, 0, NOW())
+        VALUES (%s, %s, %s, %s, %s, '', '', 0, %s, 0, NOW())
         ON CONFLICT (channel_id) DO UPDATE
         SET guild_id = COALESCE(EXCLUDED.guild_id, channel_profiles.guild_id),
+            parent_channel_id = COALESCE(EXCLUDED.parent_channel_id, channel_profiles.parent_channel_id),
             channel_name = COALESCE(EXCLUDED.channel_name, channel_profiles.channel_name),
             last_fetched_discord_message_id = GREATEST(
                 COALESCE(channel_profiles.last_fetched_discord_message_id, 0),
@@ -1071,6 +1660,7 @@ def update_channel_fetch_checkpoint(
                 (
                     channel_id,
                     guild_id,
+                    parent_channel_id,
                     channel_name,
                     provisional,
                     int(last_discord_message_id),
@@ -1084,16 +1674,18 @@ def advance_channel_consolidation_checkpoint(
     channel_name: str | None,
     last_message_id: int,
     delta_messages: int,
+    parent_channel_id: int | None = None,
 ) -> None:
     """Actualiza el puntero de progreso tras cada bloque consolidado para no perder avance."""
     sql = """
         INSERT INTO channel_profiles (
-            channel_id, guild_id, channel_name, overall_summary, main_topics,
+            channel_id, guild_id, parent_channel_id, channel_name, overall_summary, main_topics,
             running_jokes, last_consolidated_message_id, total_messages_analyzed, updated_at
         )
-        VALUES (%s, %s, %s, %s, '', '', %s, %s, NOW())
+        VALUES (%s, %s, %s, %s, %s, '', '', %s, %s, NOW())
         ON CONFLICT (channel_id) DO UPDATE
         SET guild_id = COALESCE(EXCLUDED.guild_id, channel_profiles.guild_id),
+            parent_channel_id = COALESCE(EXCLUDED.parent_channel_id, channel_profiles.parent_channel_id),
             channel_name = COALESCE(EXCLUDED.channel_name, channel_profiles.channel_name),
             last_consolidated_message_id = GREATEST(
                 channel_profiles.last_consolidated_message_id,
@@ -1110,6 +1702,7 @@ def advance_channel_consolidation_checkpoint(
                 (
                     channel_id,
                     guild_id,
+                    parent_channel_id,
                     channel_name,
                     provisional,
                     int(last_message_id),
@@ -1155,7 +1748,7 @@ def update_ingestion_job(
             facts_added = COALESCE(%s, facts_added),
             lore_added = COALESCE(%s, lore_added),
             error_message = COALESCE(%s, error_message),
-            finished_at = CASE WHEN %s IN ('completed', 'failed') THEN NOW() ELSE finished_at END
+            finished_at = CASE WHEN %s IN ('completed', 'failed', 'interrupted') THEN NOW() ELSE finished_at END
         WHERE id = %s;
     """
     with get_conn() as conn:
@@ -1176,8 +1769,25 @@ def update_ingestion_job(
             )
 
 
+def recover_stale_ingestion_jobs() -> int:
+    """Marca como interrumpidos los trabajos de ingesta huérfanos tras un cierre abrupto."""
+    sql = """
+        UPDATE ingestion_jobs
+        SET status = 'interrupted',
+            error_message = COALESCE(error_message, 'Interrumpido por reinicio del bot.'),
+            finished_at = NOW()
+        WHERE status IN ('running', 'consolidating')
+          AND finished_at IS NULL;
+    """
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            return int(cur.rowcount)
+
+
 def get_channel_stats(channel_id: int, guild_id: int | None) -> dict[str, Any]:
     """Devuelve métricas resumidas del canal y servidor para !estado."""
+    scope_gid = int(guild_id) if guild_id is not None else 0
     with get_conn() as conn:
         with conn.cursor() as cur:
             cur.execute("SELECT COUNT(*) FROM messages WHERE channel_id = %s;", (channel_id,))
@@ -1186,7 +1796,19 @@ def get_channel_stats(channel_id: int, guild_id: int | None) -> dict[str, Any]:
             cur.execute("SELECT COUNT(*) FROM memory_episodes WHERE channel_id = %s;", (channel_id,))
             channel_episodes = int(cur.fetchone()[0])
 
-            cur.execute("SELECT COUNT(*) FROM user_facts;")
+            cur.execute(
+                """
+                SELECT COUNT(*)
+                FROM messages m
+                LEFT JOIN channel_profiles cp ON cp.channel_id = m.channel_id
+                WHERE m.channel_id = %s
+                  AND m.id > COALESCE(cp.last_consolidated_message_id, 0);
+                """,
+                (channel_id,),
+            )
+            unconsolidated = int(cur.fetchone()[0])
+
+            cur.execute("SELECT COUNT(*) FROM user_facts WHERE status <> 'superseded';")
             total_facts = int(cur.fetchone()[0])
 
             if guild_id is not None:
@@ -1196,25 +1818,20 @@ def get_channel_stats(channel_id: int, guild_id: int | None) -> dict[str, Any]:
                 training_count = int(cur.fetchone()[0])
                 cur.execute("SELECT COUNT(*) FROM web_knowledge WHERE guild_id = %s OR guild_id IS NULL;", (guild_id,))
                 web_knowledge_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM kg_nodes WHERE guild_id = %s OR guild_id IS NULL;", (guild_id,))
-                kg_nodes_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM kg_edges WHERE (guild_id = %s OR guild_id IS NULL) AND NOT superseded;", (guild_id,))
-                kg_edges_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM user_aliases WHERE guild_id = %s OR guild_id IS NULL;", (guild_id,))
-                user_aliases_count = int(cur.fetchone()[0])
             else:
-                cur.execute("SELECT COUNT(*) FROM server_lore;")
+                cur.execute("SELECT COUNT(*) FROM server_lore WHERE guild_id IS NULL AND channel_id = %s;", (channel_id,))
                 lore_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM training_examples;")
+                cur.execute("SELECT COUNT(*) FROM training_examples WHERE guild_id IS NULL;", )
                 training_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM web_knowledge;")
+                cur.execute("SELECT COUNT(*) FROM web_knowledge WHERE guild_id IS NULL;")
                 web_knowledge_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM kg_nodes;")
-                kg_nodes_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM kg_edges WHERE NOT superseded;")
-                kg_edges_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM user_aliases;")
-                user_aliases_count = int(cur.fetchone()[0])
+
+            cur.execute("SELECT COUNT(*) FROM kg_nodes WHERE scope_guild_id = %s;", (scope_gid,))
+            kg_nodes_count = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM kg_edges WHERE scope_guild_id = %s AND NOT superseded;", (scope_gid,))
+            kg_edges_count = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM user_aliases WHERE scope_guild_id = %s;", (scope_gid,))
+            user_aliases_count = int(cur.fetchone()[0])
 
             cur.execute("SELECT COUNT(*) FROM ultron_thoughts;")
             thoughts_count = int(cur.fetchone()[0])
@@ -1226,7 +1843,7 @@ def get_channel_stats(channel_id: int, guild_id: int | None) -> dict[str, Any]:
     return {
         "channel_messages": channel_messages,
         "channel_episodes": channel_episodes,
-        "unconsolidated_messages": get_unconsolidated_message_count(channel_id),
+        "unconsolidated_messages": unconsolidated,
         "total_user_facts": total_facts,
         "guild_lore_count": lore_count,
         "training_examples_count": training_count,
@@ -1256,20 +1873,35 @@ def get_core_identity() -> str:
 
 
 def get_evolution_settings() -> dict[str, Any]:
-    """Obtiene la configuración y estado actual de evolución de personalidad."""
+    """Obtiene la configuración y estado actual de evolución de personalidad en una sola consulta."""
     env_flag = os.getenv("EVOLUTION_ENABLED", "true").strip().lower()
-    raw_enabled = (get_config("evolution_enabled", env_flag) or env_flag).strip().lower()
+    keys = [
+        "evolution_enabled",
+        "evolution_message_interval",
+        "last_evolution_message_id",
+        "personality_version",
+        "current_mood",
+        "learned_slang",
+    ]
+    cfg: dict[str, str] = {}
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute("SELECT key, value FROM bot_config WHERE key = ANY(%s);", (keys,))
+            for k, v in cur.fetchall():
+                cfg[str(k)] = str(v)
+
+    raw_enabled = (cfg.get("evolution_enabled", env_flag) or env_flag).strip().lower()
     enabled = raw_enabled in ("true", "1", "on", "si", "sí")
     try:
-        interval = max(10, int(get_config("evolution_message_interval", "45") or "45"))
+        interval = max(10, int(cfg.get("evolution_message_interval", "45") or "45"))
     except ValueError:
         interval = 45
     try:
-        last_msg_id = int(get_config("last_evolution_message_id", "0") or "0")
+        last_msg_id = int(cfg.get("last_evolution_message_id", "0") or "0")
     except ValueError:
         last_msg_id = 0
     try:
-        version = int(get_config("personality_version", "1") or "1")
+        version = int(cfg.get("personality_version", "1") or "1")
     except ValueError:
         version = 1
 
@@ -1278,9 +1910,49 @@ def get_evolution_settings() -> dict[str, Any]:
         "interval": interval,
         "last_message_id": last_msg_id,
         "version": version,
-        "mood": get_config("current_mood", "sarcástico, observador y con humor ácido") or "",
-        "slang": get_config("learned_slang", "") or "",
+        "mood": cfg.get("current_mood", "sarcástico, observador y con humor ácido") or "",
+        "slang": cfg.get("learned_slang", "") or "",
     }
+
+
+def get_gaming_mode_settings() -> dict[str, Any]:
+    """Obtiene la configuración persistente del modo de juego y su política de memoria."""
+    env_enabled = os.getenv("GAMING_MODE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    env_policy = (os.getenv("GAMING_MEMORY_POLICY", "throttle") or "throttle").strip().lower()
+    if env_policy not in ("throttle", "defer", "normal"):
+        env_policy = "throttle"
+    cfg: dict[str, str] = {}
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT key, value FROM bot_config WHERE key IN ('gaming_mode_enabled', 'gaming_mode_auto', 'gaming_memory_policy');"
+            )
+            for k, v in cur.fetchall():
+                cfg[str(k)] = str(v)
+    raw_en = cfg.get("gaming_mode_enabled")
+    enabled = env_enabled if raw_en is None else raw_en.strip().lower() in ("1", "true", "on", "si", "sí")
+    auto = (cfg.get("gaming_mode_auto", "false") or "false").strip().lower() in ("1", "true", "on", "si", "sí")
+    raw_pol = (cfg.get("gaming_memory_policy") or env_policy).strip().lower()
+    policy = raw_pol if raw_pol in ("throttle", "defer", "normal") else env_policy
+    return {"enabled": enabled, "auto": auto, "policy": policy}
+
+
+def set_gaming_mode_settings(
+    enabled: bool | None = None,
+    auto: bool | None = None,
+    policy: str | None = None,
+) -> dict[str, Any]:
+    """Persiste el estado del modo de juego, detección automática y política BGE-M3/memoria."""
+    if enabled is not None:
+        set_config("gaming_mode_enabled", "true" if enabled else "false")
+    if auto is not None:
+        set_config("gaming_mode_auto", "true" if auto else "false")
+    if policy is not None:
+        clean_p = policy.strip().lower()
+        if clean_p not in ("throttle", "defer", "normal"):
+            clean_p = "throttle"
+        set_config("gaming_memory_policy", clean_p)
+    return get_gaming_mode_settings()
 
 
 def set_evolution_enabled(enabled: bool, interval: int | None = None) -> dict[str, Any]:
@@ -1291,12 +1963,17 @@ def set_evolution_enabled(enabled: bool, interval: int | None = None) -> dict[st
     return get_evolution_settings()
 
 
-def count_human_messages_after(message_id: int) -> int:
-    """Cuenta mensajes humanos globales posteriores a un ID."""
-    sql = "SELECT COUNT(*) FROM messages WHERE role = 'user' AND id > %s;"
+def count_human_messages_after(message_id: int, guild_id: int | None = None) -> int:
+    """Cuenta mensajes humanos posteriores a un ID (opcionalmente filtrado por guild)."""
+    if guild_id is not None:
+        sql = "SELECT COUNT(*) FROM messages WHERE role = 'user' AND id > %s AND guild_id = %s;"
+        params: tuple[Any, ...] = (message_id, int(guild_id))
+    else:
+        sql = "SELECT COUNT(*) FROM messages WHERE role = 'user' AND id > %s;"
+        params = (message_id,)
     with get_conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(sql, (message_id,))
+            cur.execute(sql, params)
             return int(cur.fetchone()[0])
 
 
@@ -1309,17 +1986,28 @@ def get_latest_message_id() -> int:
             return int(cur.fetchone()[0])
 
 
-def get_recent_global_messages(limit: int = 50) -> list[dict[str, Any]]:
-    """Devuelve los últimos mensajes del servidor en orden cronológico."""
-    sql = """
-        SELECT id, guild_id, channel_id, discord_user_id, username, role, content, created_at
-        FROM messages
-        ORDER BY id DESC
-        LIMIT %s;
-    """
+def get_recent_global_messages(limit: int = 50, guild_id: int | None = None) -> list[dict[str, Any]]:
+    """Devuelve los últimos mensajes del servidor en orden cronológico (sin fugas entre guilds)."""
+    if guild_id is not None:
+        sql = """
+            SELECT id, guild_id, channel_id, discord_user_id, username, role, content, created_at
+            FROM messages
+            WHERE guild_id = %s
+            ORDER BY id DESC
+            LIMIT %s;
+        """
+        params: tuple[Any, ...] = (int(guild_id), limit)
+    else:
+        sql = """
+            SELECT id, guild_id, channel_id, discord_user_id, username, role, content, created_at
+            FROM messages
+            ORDER BY id DESC
+            LIMIT %s;
+        """
+        params = (limit,)
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, (limit,))
+            cur.execute(sql, params)
             rows = cur.fetchall()
     return [dict(row) for row in reversed(rows)]
 
@@ -1437,7 +2125,7 @@ def get_personality_history(limit: int = 10) -> list[dict[str, Any]]:
 
 
 def get_personality_version(version: int) -> dict[str, Any] | None:
-    """Obtiene una versión concreta de personality_history."""
+    """Obtiene una versión concreta de personality_history (con respaldo para v1 inicial)."""
     sql = """
         SELECT id, version, previous_prompt, new_prompt, reflection,
                learned_slang, current_mood, messages_analyzed, source, created_at
@@ -1450,7 +2138,33 @@ def get_personality_version(version: int) -> dict[str, Any] | None:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(sql, (version,))
             row = cur.fetchone()
-    return dict(row) if row else None
+            if row:
+                return dict(row)
+            if int(version) == 1:
+                cur.execute(
+                    """
+                    SELECT previous_prompt, created_at
+                    FROM personality_history
+                    WHERE version = 2 AND previous_prompt IS NOT NULL
+                    ORDER BY id ASC
+                    LIMIT 1;
+                    """
+                )
+                v2 = cur.fetchone()
+                if v2 and v2.get("previous_prompt"):
+                    return {
+                        "id": 0,
+                        "version": 1,
+                        "previous_prompt": None,
+                        "new_prompt": v2["previous_prompt"],
+                        "reflection": "Versión inicial base recuperada desde v2.previous_prompt",
+                        "learned_slang": "",
+                        "current_mood": "sarcástico, observador y con humor ácido",
+                        "messages_analyzed": 0,
+                        "source": "seed",
+                        "created_at": v2.get("created_at"),
+                    }
+    return None
 
 
 def add_training_example(
@@ -1509,7 +2223,7 @@ def add_training_example(
 
 
 def get_training_examples(guild_id: int | None, limit: int = 50) -> list[dict[str, Any]]:
-    """Lista los ejemplos enseñados por los usuarios del servidor."""
+    """Lista los ejemplos enseñados por los usuarios del servidor (sin fugas en DM)."""
     if guild_id is not None:
         sql = """
             SELECT id, guild_id, channel_id, taught_by_user_id, taught_by_name,
@@ -1525,6 +2239,7 @@ def get_training_examples(guild_id: int | None, limit: int = 50) -> list[dict[st
             SELECT id, guild_id, channel_id, taught_by_user_id, taught_by_name,
                    input_text, ideal_response, category, created_at
             FROM training_examples
+            WHERE guild_id IS NULL
             ORDER BY id DESC
             LIMIT %s;
         """
@@ -1540,30 +2255,55 @@ def get_training_examples_for_search(
     guild_id: int | None,
     query_text: str = "",
 ) -> list[dict[str, Any]]:
-    """Obtiene ejemplos enseñados con ranking FTS español y vector BYTEA."""
-    clean_query = re.sub(r"\s+", " ", query_text or "").strip()
-    scope_clause = "(guild_id = %s OR guild_id IS NULL)" if guild_id is not None else "TRUE"
+    """Obtiene ejemplos enseñados con índice GIN FTS y estricto aislamiento en DM."""
+    scope_clause = "(guild_id = %s OR guild_id IS NULL)" if guild_id is not None else "guild_id IS NULL"
     scope_params: list[Any] = [guild_id] if guild_id is not None else []
+    or_tsq = _build_spanish_or_tsquery(query_text)
 
-    if clean_query:
+    if or_tsq:
         sql = f"""
-            SELECT id, guild_id, channel_id, taught_by_user_id, taught_by_name,
-                   input_text, ideal_response, category, embedding, embedding_dim, created_at,
-                   ts_rank(
-                       to_tsvector('spanish', COALESCE(input_text, '') || ' ' || COALESCE(ideal_response, '')),
-                       plainto_tsquery('spanish', %s)
-                   ) AS fts_rank
-            FROM training_examples
-            WHERE {scope_clause}
-            ORDER BY id DESC
-            LIMIT 250;
+            WITH lexical_hits AS (
+                SELECT id, guild_id, channel_id, taught_by_user_id, taught_by_name,
+                       input_text, ideal_response, category, embedding, embedding_dim, created_at,
+                       ts_rank_cd(
+                           to_tsvector('spanish', COALESCE(input_text, '') || ' ' || COALESCE(ideal_response, '')),
+                           to_tsquery('spanish', %s)
+                       ) AS fts_rank
+                FROM training_examples
+                WHERE {scope_clause}
+                  AND to_tsvector('spanish', COALESCE(input_text, '') || ' ' || COALESCE(ideal_response, '')) @@ to_tsquery('spanish', %s)
+                ORDER BY fts_rank DESC, id DESC
+                LIMIT 80
+            ),
+            recent_pool AS (
+                SELECT id, guild_id, channel_id, taught_by_user_id, taught_by_name,
+                       input_text, ideal_response, category, embedding, embedding_dim, created_at,
+                       ts_rank_cd(
+                           to_tsvector('spanish', COALESCE(input_text, '') || ' ' || COALESCE(ideal_response, '')),
+                           to_tsquery('spanish', %s)
+                       ) AS fts_rank
+                FROM training_examples
+                WHERE {scope_clause}
+                ORDER BY id DESC
+                LIMIT 160
+            ),
+            merged AS (
+                SELECT * FROM lexical_hits
+                UNION ALL
+                SELECT * FROM recent_pool
+            )
+            SELECT DISTINCT ON (id)
+                   id, guild_id, channel_id, taught_by_user_id, taught_by_name,
+                   input_text, ideal_response, category, embedding, embedding_dim, created_at, fts_rank
+            FROM merged
+            ORDER BY id, fts_rank DESC;
         """
-        params = [clean_query] + scope_params
+        params: list[Any] = [or_tsq] + scope_params + [or_tsq, or_tsq] + scope_params
     else:
         sql = f"""
             SELECT id, guild_id, channel_id, taught_by_user_id, taught_by_name,
                    input_text, ideal_response, category, embedding, embedding_dim, created_at,
-                   0.0 AS fts_rank
+                   0.0::real AS fts_rank
             FROM training_examples
             WHERE {scope_clause}
             ORDER BY id DESC
@@ -1655,39 +2395,59 @@ def get_user_profiles(user_ids: list[int]) -> dict[int, dict[str, Any]]:
     return {row["discord_user_id"]: dict(row) for row in rows}
 
 
-def get_user_messages_sample(discord_user_id: int, limit: int = 60) -> list[dict[str, Any]]:
-    """Devuelve muestra reciente de mensajes de un usuario concreto."""
-    sql = """
-        SELECT id, channel_id, content, created_at
-        FROM messages
-        WHERE discord_user_id = %s AND role = 'user'
-        ORDER BY id DESC
-        LIMIT %s;
-    """
+def get_user_messages_sample(
+    discord_user_id: int,
+    limit: int = 60,
+    guild_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Devuelve muestra reciente de mensajes de un usuario concreto (opcionalmente acotada al guild)."""
+    if guild_id is not None:
+        sql = """
+            SELECT id, channel_id, content, created_at
+            FROM messages
+            WHERE discord_user_id = %s AND role = 'user' AND guild_id = %s
+            ORDER BY id DESC
+            LIMIT %s;
+        """
+        params: tuple[Any, ...] = (discord_user_id, int(guild_id), limit)
+    else:
+        sql = """
+            SELECT id, channel_id, content, created_at
+            FROM messages
+            WHERE discord_user_id = %s AND role = 'user'
+            ORDER BY id DESC
+            LIMIT %s;
+        """
+        params = (discord_user_id, limit)
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, (discord_user_id, limit))
+            cur.execute(sql, params)
             rows = cur.fetchall()
     return [dict(row) for row in reversed(rows)]
 
 
-def get_active_users_for_profiling(min_messages: int = 5) -> list[dict[str, Any]]:
-    """Lista usuarios humanos cuyo conteo de mensajes creció desde su último perfil."""
-    sql = """
+def get_active_users_for_profiling(
+    min_messages: int = 5,
+    guild_id: int | None = None,
+) -> list[dict[str, Any]]:
+    """Lista usuarios humanos con mensajes nuevos desde su último perfil, rotando primero los menos actualizados."""
+    guild_filter = "AND m.guild_id = %s" if guild_id is not None else ""
+    sql = f"""
         SELECT u.discord_user_id, u.username, u.display_name,
                COUNT(m.id) AS total_messages,
                COALESCE(up.message_count, 0) AS profiled_count
         FROM users u
-        JOIN messages m ON m.discord_user_id = u.discord_user_id AND m.role = 'user'
+        JOIN messages m ON m.discord_user_id = u.discord_user_id AND m.role = 'user' {guild_filter}
         LEFT JOIN user_profiles up ON up.discord_user_id = u.discord_user_id
-        GROUP BY u.discord_user_id, u.username, u.display_name, up.discord_user_id, up.message_count
+        GROUP BY u.discord_user_id, u.username, u.display_name, up.discord_user_id, up.message_count, up.updated_at
         HAVING COUNT(m.id) >= %s
            AND (up.discord_user_id IS NULL OR COUNT(m.id) - COALESCE(up.message_count, 0) >= 15)
-        ORDER BY COUNT(m.id) DESC;
+        ORDER BY up.updated_at ASC NULLS FIRST, COUNT(m.id) DESC;
     """
+    params: list[Any] = ([int(guild_id)] if guild_id is not None else []) + [min_messages]
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, (min_messages,))
+            cur.execute(sql, params)
             return [dict(row) for row in cur.fetchall()]
 
 
@@ -2622,35 +3382,68 @@ def get_web_knowledge_for_search(
     query_text: str = "",
     limit: int = 200,
 ) -> list[dict[str, Any]]:
-    """Obtiene conocimiento web guardado con ranking FTS español y vector BYTEA."""
-    clean_query = re.sub(r"\s+", " ", query_text or "").strip()
-    scope_clause = "(guild_id = %s OR guild_id IS NULL)" if guild_id is not None else "TRUE"
+    """Obtiene conocimiento web guardado combinando índice GIN FTS y pool reciente con aislamiento."""
+    scope_clause = "(guild_id = %s OR guild_id IS NULL)" if guild_id is not None else "guild_id IS NULL"
     scope_params: list[Any] = [int(guild_id)] if guild_id is not None else []
+    or_tsq = _build_spanish_or_tsquery(query_text)
 
-    if clean_query:
+    if or_tsq:
         sql = f"""
-            SELECT id, guild_id, topic, topic_norm, summary, key_facts,
+            WITH lexical_hits AS (
+                SELECT id, guild_id, topic, topic_norm, summary, key_facts,
+                       source_urls, queries_used, category, time_sensitive, confidence,
+                       times_enriched, embedding, embedding_dim, created_at, updated_at,
+                       ts_rank_cd(
+                           to_tsvector(
+                               'spanish',
+                               COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_facts, '')
+                           ),
+                           to_tsquery('spanish', %s)
+                       ) AS fts_rank
+                FROM web_knowledge
+                WHERE {scope_clause}
+                  AND to_tsvector(
+                          'spanish',
+                          COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_facts, '')
+                      ) @@ to_tsquery('spanish', %s)
+                ORDER BY fts_rank DESC, updated_at DESC, id DESC
+                LIMIT 80
+            ),
+            recent_pool AS (
+                SELECT id, guild_id, topic, topic_norm, summary, key_facts,
+                       source_urls, queries_used, category, time_sensitive, confidence,
+                       times_enriched, embedding, embedding_dim, created_at, updated_at,
+                       ts_rank_cd(
+                           to_tsvector(
+                               'spanish',
+                               COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_facts, '')
+                           ),
+                           to_tsquery('spanish', %s)
+                       ) AS fts_rank
+                FROM web_knowledge
+                WHERE {scope_clause}
+                ORDER BY updated_at DESC, id DESC
+                LIMIT %s
+            ),
+            merged AS (
+                SELECT * FROM lexical_hits
+                UNION ALL
+                SELECT * FROM recent_pool
+            )
+            SELECT DISTINCT ON (id)
+                   id, guild_id, topic, topic_norm, summary, key_facts,
                    source_urls, queries_used, category, time_sensitive, confidence,
-                   times_enriched, embedding, embedding_dim, created_at, updated_at,
-                   ts_rank(
-                       to_tsvector(
-                           'spanish',
-                           COALESCE(topic, '') || ' ' || COALESCE(summary, '') || ' ' || COALESCE(key_facts, '')
-                       ),
-                       plainto_tsquery('spanish', %s)
-                   ) AS fts_rank
-            FROM web_knowledge
-            WHERE {scope_clause}
-            ORDER BY updated_at DESC, id DESC
-            LIMIT %s;
+                   times_enriched, embedding, embedding_dim, created_at, updated_at, fts_rank
+            FROM merged
+            ORDER BY id, fts_rank DESC;
         """
-        params = [clean_query] + scope_params + [int(limit)]
+        params: list[Any] = [or_tsq] + scope_params + [or_tsq, or_tsq] + scope_params + [min(160, int(limit))]
     else:
         sql = f"""
             SELECT id, guild_id, topic, topic_norm, summary, key_facts,
                    source_urls, queries_used, category, time_sensitive, confidence,
                    times_enriched, embedding, embedding_dim, created_at, updated_at,
-                   0.0 AS fts_rank
+                   0.0::real AS fts_rank
             FROM web_knowledge
             WHERE {scope_clause}
             ORDER BY updated_at DESC, id DESC
@@ -2673,7 +3466,7 @@ def get_web_knowledge_for_search(
 
 
 def list_web_knowledge(guild_id: int | None, limit: int = 25) -> list[dict[str, Any]]:
-    """Lista los temas más recientes aprendidos desde internet."""
+    """Lista los temas más recientes aprendidos desde internet sin fugas entre ámbitos."""
     if guild_id is not None:
         sql = """
             SELECT id, topic, summary, key_facts, source_urls, category,
@@ -2689,6 +3482,7 @@ def list_web_knowledge(guild_id: int | None, limit: int = 25) -> list[dict[str, 
             SELECT id, topic, summary, key_facts, source_urls, category,
                    time_sensitive, times_enriched, created_at, updated_at
             FROM web_knowledge
+            WHERE guild_id IS NULL
             ORDER BY updated_at DESC, id DESC
             LIMIT %s;
         """
@@ -2737,8 +3531,10 @@ def _normalize_kg_key(text: str) -> str:
     return cleaned[:120]
 
 
-def get_all_users(limit: int = 300) -> list[dict[str, Any]]:
-    """Lista los usuarios registrados en PostgreSQL ordenados por actividad reciente."""
+def get_all_users(limit: int = 300, guild_id: int | None = None) -> list[dict[str, Any]]:
+    """Lista los usuarios registrados (acotados al servidor si se indica guild_id)."""
+    if guild_id is not None:
+        return get_guild_users(guild_id, limit=limit)
     sql = """
         SELECT discord_user_id, username, display_name, last_seen
         FROM users
@@ -2751,12 +3547,38 @@ def get_all_users(limit: int = 300) -> list[dict[str, Any]]:
             return [dict(row) for row in cur.fetchall()]
 
 
+def get_guild_users(guild_id: int | None, limit: int = 1000) -> list[dict[str, Any]]:
+    """Lista estrictamente los usuarios que pertenecen o tienen actividad registrada en un guild."""
+    if guild_id is None:
+        return []
+    gid = int(guild_id)
+    sql = """
+        SELECT u.discord_user_id, u.username, u.display_name, u.last_seen
+        FROM users u
+        WHERE EXISTS (SELECT 1 FROM messages m WHERE m.discord_user_id = u.discord_user_id AND m.guild_id = %s)
+           OR EXISTS (SELECT 1 FROM user_aliases ua WHERE ua.discord_user_id = u.discord_user_id AND ua.scope_guild_id = %s)
+           OR EXISTS (SELECT 1 FROM kg_nodes kn WHERE kn.discord_user_id = u.discord_user_id AND kn.scope_guild_id = %s)
+           OR EXISTS (SELECT 1 FROM voice_sessions vs WHERE vs.discord_user_id = u.discord_user_id AND vs.guild_id = %s)
+           OR EXISTS (SELECT 1 FROM user_presence_log upl WHERE upl.discord_user_id = u.discord_user_id AND upl.guild_id = %s)
+        ORDER BY u.last_seen DESC NULLS LAST, u.discord_user_id ASC
+        LIMIT %s;
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql, (gid, gid, gid, gid, gid, int(limit)))
+            return [dict(row) for row in cur.fetchall()]
+
+
 def add_user_alias(
     guild_id: int | None,
     discord_user_id: int,
     alias: str,
     alias_type: str = "nickname",
     source: str = "auto",
+    *,
+    confidence: float | None = None,
+    evidence: str | None = None,
+    source_message_id: int | None = None,
 ) -> dict[str, Any] | None:
     """Registra o actualiza un apodo o nombre real para un usuario y lo enlaza al nodo persona."""
     clean_alias = re.sub(r"\s+", " ", (alias or "").strip().lstrip("@"))[:80]
@@ -2766,15 +3588,33 @@ def add_user_alias(
     scope_guild_id = int(guild_id) if guild_id is not None else 0
     clean_type = re.sub(r"\s+", "_", (alias_type or "nickname").strip().lower())[:30] or "nickname"
     clean_source = (source or "auto").strip().lower()[:30] or "auto"
+    if confidence is not None:
+        eff_conf = max(0.0, min(1.0, float(confidence)))
+    elif clean_source in ("manual", "correction"):
+        eff_conf = 0.98
+    elif clean_type == "derived":
+        eff_conf = 0.60
+    else:
+        eff_conf = 0.72
+    clean_ev = re.sub(r"\s+", " ", (evidence or "").strip())[:240] or None
 
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             cur.execute(
                 """
+                INSERT INTO users (discord_user_id, username, display_name, first_seen, last_seen)
+                VALUES (%s, %s, %s, NOW(), NOW())
+                ON CONFLICT (discord_user_id) DO NOTHING;
+                """,
+                (int(discord_user_id), f"user_{int(discord_user_id)}", clean_alias),
+            )
+            cur.execute(
+                """
                 INSERT INTO user_aliases (
-                    guild_id, scope_guild_id, discord_user_id, alias, alias_norm, alias_type, source
+                    guild_id, scope_guild_id, discord_user_id, alias, alias_norm,
+                    alias_type, source, confidence, evidence, source_message_id
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
                 ON CONFLICT (scope_guild_id, discord_user_id, alias_norm) DO UPDATE
                 SET alias = EXCLUDED.alias,
                     alias_type = CASE
@@ -2784,8 +3624,11 @@ def add_user_alias(
                     source = CASE
                         WHEN user_aliases.source = 'manual' THEN 'manual'
                         ELSE EXCLUDED.source
-                    END
-                RETURNING id, discord_user_id, alias, alias_norm, alias_type, source;
+                    END,
+                    confidence = GREATEST(user_aliases.confidence, EXCLUDED.confidence),
+                    evidence = COALESCE(EXCLUDED.evidence, user_aliases.evidence),
+                    source_message_id = COALESCE(EXCLUDED.source_message_id, user_aliases.source_message_id)
+                RETURNING id, discord_user_id, alias, alias_norm, alias_type, source, confidence;
                 """,
                 (
                     guild_id,
@@ -2795,51 +3638,64 @@ def add_user_alias(
                     alias_norm,
                     clean_type,
                     clean_source,
+                    eff_conf,
+                    clean_ev,
+                    source_message_id,
                 ),
             )
             row = cur.fetchone()
 
-            cur.execute(
-                """
-                SELECT id, aliases
-                FROM kg_nodes
-                WHERE scope_guild_id = %s AND discord_user_id = %s
-                LIMIT 1;
-                """,
-                (scope_guild_id, int(discord_user_id)),
-            )
-            node_row = cur.fetchone()
-            if node_row:
-                merged = _merge_unique_str_list(node_row.get("aliases"), [clean_alias], 20)
+            if clean_type != "derived":
                 cur.execute(
-                    "UPDATE kg_nodes SET aliases = %s, updated_at = NOW() WHERE id = %s;",
-                    (merged, int(node_row["id"])),
+                    """
+                    SELECT id, aliases
+                    FROM kg_nodes
+                    WHERE scope_guild_id = %s AND discord_user_id = %s
+                    LIMIT 1;
+                    """,
+                    (scope_guild_id, int(discord_user_id)),
                 )
+                node_row = cur.fetchone()
+                if node_row:
+                    merged = _merge_unique_str_list(node_row.get("aliases"), [clean_alias], 20)
+                    cur.execute(
+                        "UPDATE kg_nodes SET aliases = %s, updated_at = NOW() WHERE id = %s;",
+                        (merged, int(node_row["id"])),
+                    )
 
     return dict(row) if row else None
 
 
-def get_user_aliases_map(guild_id: int | None) -> dict[int, list[dict[str, Any]]]:
-    """Devuelve todos los apodos conocidos agrupados por discord_user_id."""
-    if guild_id is not None:
-        sql = """
-            SELECT id, discord_user_id, alias, alias_norm, alias_type, source
-            FROM user_aliases
-            WHERE guild_id = %s OR guild_id IS NULL
-            ORDER BY (source = 'manual') DESC, id ASC;
-        """
-        params: tuple[Any, ...] = (int(guild_id),)
-    else:
-        sql = """
-            SELECT id, discord_user_id, alias, alias_norm, alias_type, source
-            FROM user_aliases
-            ORDER BY (source = 'manual') DESC, id ASC;
-        """
-        params = ()
+def delete_user_alias(guild_id: int | None, discord_user_id: int, alias: str) -> bool:
+    """Elimina un apodo específico de un usuario dentro de su servidor."""
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+    alias_norm = _normalize_kg_key(alias)
+    if not alias_norm:
+        return False
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                DELETE FROM user_aliases
+                WHERE scope_guild_id = %s AND discord_user_id = %s AND alias_norm = %s;
+                """,
+                (scope_guild_id, int(discord_user_id), alias_norm),
+            )
+            return cur.rowcount > 0
 
+
+def get_user_aliases_map(guild_id: int | None) -> dict[int, list[dict[str, Any]]]:
+    """Devuelve todos los apodos conocidos dentro del servidor (sin cruzar guilds ni DMs)."""
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+    sql = """
+        SELECT id, discord_user_id, alias, alias_norm, alias_type, source, confidence, evidence
+        FROM user_aliases
+        WHERE scope_guild_id = %s
+        ORDER BY (source IN ('manual', 'correction')) DESC, confidence DESC, id ASC;
+    """
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, params)
+            cur.execute(sql, (scope_guild_id,))
             rows = cur.fetchall()
 
     grouped: dict[int, list[dict[str, Any]]] = {}
@@ -2853,34 +3709,23 @@ def get_aliases_for_users(
     user_ids: list[int],
     guild_id: int | None = None,
 ) -> dict[int, list[str]]:
-    """Devuelve la lista limpia de apodos/alias para un conjunto de usuarios."""
+    """Devuelve la lista limpia de apodos/alias para un conjunto de usuarios dentro del ámbito."""
     unique_ids = list({int(uid) for uid in user_ids if uid is not None})
     if not unique_ids:
         return {}
 
-    if guild_id is not None:
-        sql = """
-            SELECT discord_user_id, alias
-            FROM user_aliases
-            WHERE discord_user_id = ANY(%s)
-              AND (guild_id = %s OR guild_id IS NULL)
-              AND alias_type != 'derived'
-            ORDER BY (source = 'manual') DESC, id ASC;
-        """
-        params: tuple[Any, ...] = (unique_ids, int(guild_id))
-    else:
-        sql = """
-            SELECT discord_user_id, alias
-            FROM user_aliases
-            WHERE discord_user_id = ANY(%s)
-              AND alias_type != 'derived'
-            ORDER BY (source = 'manual') DESC, id ASC;
-        """
-        params = (unique_ids,)
-
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+    sql = """
+        SELECT discord_user_id, alias
+        FROM user_aliases
+        WHERE discord_user_id = ANY(%s)
+          AND scope_guild_id = %s
+          AND alias_type != 'derived'
+        ORDER BY (source IN ('manual', 'correction')) DESC, confidence DESC, id ASC;
+    """
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, params)
+            cur.execute(sql, (unique_ids, scope_guild_id))
             rows = cur.fetchall()
 
     out: dict[int, list[str]] = {}
@@ -2900,9 +3745,9 @@ def upsert_kg_node(
     summary: str | None = None,
     aliases: list[str] | None = None,
 ) -> dict[str, Any]:
-    """Crea o enriquece un nodo en la red de conocimientos (personas, juegos, conceptos)."""
+    """Crea o enriquece un nodo en la red de conocimientos sin colisionar entre usuarios homónimos."""
     clean_name = re.sub(r"\s+", " ", (name or "").strip())[:140] or "Entidad"
-    name_norm = _normalize_kg_key(clean_name) or "entidad"
+    base_norm = _normalize_kg_key(clean_name) or "entidad"
     scope_guild_id = int(guild_id) if guild_id is not None else 0
     clean_type = re.sub(r"\s+", "_", (node_type or "concept").strip().lower())[:40] or "concept"
     clean_summary = re.sub(r"\s+", " ", (summary or "").strip())[:500] or None
@@ -2910,17 +3755,27 @@ def upsert_kg_node(
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             if discord_user_id is not None:
+                uid_int = int(discord_user_id)
                 cur.execute(
                     """
-                    SELECT id, name, aliases, summary
+                    SELECT id, name, name_norm, aliases, summary
                     FROM kg_nodes
                     WHERE scope_guild_id = %s AND discord_user_id = %s
                     LIMIT 1;
                     """,
-                    (scope_guild_id, int(discord_user_id)),
+                    (scope_guild_id, uid_int),
                 )
                 existing_user_node = cur.fetchone()
                 if existing_user_node:
+                    target_norm = base_norm
+                    if existing_user_node.get("name_norm") != base_norm:
+                        cur.execute(
+                            "SELECT id FROM kg_nodes WHERE scope_guild_id = %s AND name_norm = %s LIMIT 1;",
+                            (scope_guild_id, base_norm),
+                        )
+                        clash = cur.fetchone()
+                        if clash and int(clash["id"]) != int(existing_user_node["id"]):
+                            target_norm = f"{base_norm[:95]} {uid_int}"[:120]
                     merged_aliases = _merge_unique_str_list(
                         existing_user_node.get("aliases"), aliases, 20
                     )
@@ -2928,6 +3783,7 @@ def upsert_kg_node(
                         """
                         UPDATE kg_nodes
                         SET name = %s,
+                            name_norm = %s,
                             summary = COALESCE(%s, summary),
                             aliases = %s,
                             mention_count = mention_count + 1,
@@ -2937,6 +3793,7 @@ def upsert_kg_node(
                         """,
                         (
                             clean_name,
+                            target_norm,
                             clean_summary,
                             merged_aliases,
                             int(existing_user_node["id"]),
@@ -2946,14 +3803,24 @@ def upsert_kg_node(
 
             cur.execute(
                 """
-                SELECT id, aliases
+                SELECT id, discord_user_id, aliases
                 FROM kg_nodes
                 WHERE scope_guild_id = %s AND name_norm = %s
                 LIMIT 1;
                 """,
-                (scope_guild_id, name_norm),
+                (scope_guild_id, base_norm),
             )
             prev_same = cur.fetchone()
+            effective_norm = base_norm
+            if (
+                discord_user_id is not None
+                and prev_same
+                and prev_same.get("discord_user_id") is not None
+                and int(prev_same["discord_user_id"]) != int(discord_user_id)
+            ):
+                effective_norm = f"{base_norm[:95]} {int(discord_user_id)}"[:120]
+                prev_same = None
+
             merged_aliases = _merge_unique_str_list(
                 prev_same.get("aliases") if prev_same else None, aliases, 20
             )
@@ -2979,7 +3846,7 @@ def upsert_kg_node(
                     guild_id,
                     scope_guild_id,
                     clean_name,
-                    name_norm,
+                    effective_norm,
                     clean_type,
                     int(discord_user_id) if discord_user_id is not None else None,
                     clean_summary,
@@ -3003,14 +3870,23 @@ def upsert_kg_edge(
     confidence: float = 0.85,
     source: str = "auto",
     contradicts_relations: list[str] | None = None,
+    channel_id: int | None = None,
+    source_message_id: int | None = None,
+    status: str | None = None,
+    valid_until: datetime | None = None,
 ) -> dict[str, Any]:
-    """Conecta o actualiza una relación en el Knowledge Graph y reemplaza contradicciones."""
+    """Conecta o actualiza una relación en el Knowledge Graph protegiendo hechos confirmados y evitando resurrecciones."""
     clean_rel = re.sub(r"\s+", " ", (relation or "").strip())[:60] or "relacionado_con"
     rel_norm = _normalize_kg_key(clean_rel).replace(" ", "_")[:60] or "relacionado_con"
     scope_guild_id = int(guild_id) if guild_id is not None else 0
     clean_source = (source or "auto").strip().lower()[:30] or "auto"
     clean_conf = max(0.0, min(1.0, float(confidence)))
     clean_evidence = re.sub(r"\s+", " ", (evidence or "").strip())[:300] or None
+    eff_status = (
+        status.strip().lower()[:24]
+        if status
+        else ("confirmed" if clean_source in ("manual", "correction") else "unverified")
+    )
 
     src_node = upsert_kg_node(
         guild_id=guild_id,
@@ -3034,7 +3910,7 @@ def upsert_kg_edge(
                     if r and _normalize_kg_key(r)
                 ]
                 if contra_norms:
-                    if clean_source in ("manual", "correction"):
+                    if clean_source == "manual":
                         cur.execute(
                             """
                             UPDATE kg_edges
@@ -3042,6 +3918,19 @@ def upsert_kg_edge(
                             WHERE scope_guild_id = %s
                               AND source_node_id = %s
                               AND relation_norm = ANY(%s)
+                              AND NOT superseded;
+                            """,
+                            (scope_guild_id, int(src_node["id"]), contra_norms),
+                        )
+                    elif clean_source == "correction":
+                        cur.execute(
+                            """
+                            UPDATE kg_edges
+                            SET superseded = TRUE, updated_at = NOW()
+                            WHERE scope_guild_id = %s
+                              AND source_node_id = %s
+                              AND relation_norm = ANY(%s)
+                              AND source <> 'manual'
                               AND NOT superseded;
                             """,
                             (scope_guild_id, int(src_node["id"]), contra_norms),
@@ -3055,6 +3944,7 @@ def upsert_kg_edge(
                               AND source_node_id = %s
                               AND relation_norm = ANY(%s)
                               AND source NOT IN ('manual', 'correction')
+                              AND status <> 'confirmed'
                               AND NOT superseded;
                             """,
                             (scope_guild_id, int(src_node["id"]), contra_norms),
@@ -3064,9 +3954,10 @@ def upsert_kg_edge(
                 """
                 INSERT INTO kg_edges (
                     guild_id, scope_guild_id, source_node_id, relation, relation_norm,
-                    target_node_id, evidence, confidence, weight, source, superseded
+                    target_node_id, evidence, confidence, weight, source, superseded,
+                    channel_id, source_message_id, status, valid_until
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, FALSE)
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 1, %s, FALSE, %s, %s, %s, %s)
                 ON CONFLICT (scope_guild_id, source_node_id, relation_norm, target_node_id) DO UPDATE
                 SET relation = EXCLUDED.relation,
                     evidence = COALESCE(EXCLUDED.evidence, kg_edges.evidence),
@@ -3076,14 +3967,25 @@ def upsert_kg_edge(
                     END,
                     weight = kg_edges.weight + 1,
                     source = CASE
-                        WHEN kg_edges.source = 'manual' AND EXCLUDED.source = 'auto' THEN 'manual'
+                        WHEN kg_edges.source = 'manual' AND EXCLUDED.source <> 'manual' THEN 'manual'
                         WHEN EXCLUDED.source IN ('manual', 'correction') THEN EXCLUDED.source
                         ELSE kg_edges.source
                     END,
-                    superseded = FALSE,
+                    status = CASE
+                        WHEN kg_edges.status = 'confirmed' AND EXCLUDED.source NOT IN ('manual', 'correction') THEN 'confirmed'
+                        WHEN EXCLUDED.status = 'confirmed' THEN 'confirmed'
+                        ELSE kg_edges.status
+                    END,
+                    channel_id = COALESCE(kg_edges.channel_id, EXCLUDED.channel_id),
+                    source_message_id = COALESCE(EXCLUDED.source_message_id, kg_edges.source_message_id),
+                    valid_until = COALESCE(EXCLUDED.valid_until, kg_edges.valid_until),
+                    superseded = CASE
+                        WHEN kg_edges.superseded AND EXCLUDED.source NOT IN ('manual', 'correction') THEN TRUE
+                        ELSE FALSE
+                    END,
                     updated_at = NOW()
                 RETURNING id, source_node_id, relation, relation_norm, target_node_id,
-                          confidence, weight, source, superseded;
+                          confidence, weight, source, status, superseded;
                 """,
                 (
                     guild_id,
@@ -3095,6 +3997,10 @@ def upsert_kg_edge(
                     clean_evidence,
                     clean_conf,
                     clean_source,
+                    channel_id,
+                    source_message_id,
+                    eff_status,
+                    valid_until,
                 ),
             )
             edge_row = dict(cur.fetchone())
@@ -3105,30 +4011,19 @@ def upsert_kg_edge(
 
 
 def get_kg_nodes_for_guild(guild_id: int | None, limit: int = 300) -> list[dict[str, Any]]:
-    """Lista los nodos del Knowledge Graph del servidor ordenados por relevancia."""
-    if guild_id is not None:
-        sql = """
-            SELECT id, guild_id, name, name_norm, node_type, discord_user_id,
-                   summary, aliases, mention_count, updated_at
-            FROM kg_nodes
-            WHERE guild_id = %s OR guild_id IS NULL
-            ORDER BY mention_count DESC, updated_at DESC
-            LIMIT %s;
-        """
-        params: tuple[Any, ...] = (int(guild_id), int(limit))
-    else:
-        sql = """
-            SELECT id, guild_id, name, name_norm, node_type, discord_user_id,
-                   summary, aliases, mention_count, updated_at
-            FROM kg_nodes
-            ORDER BY mention_count DESC, updated_at DESC
-            LIMIT %s;
-        """
-        params = (int(limit),)
-
+    """Lista los nodos del Knowledge Graph estrictamente acotados al ámbito (sin cruzar guilds/DMs)."""
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+    sql = """
+        SELECT id, guild_id, name, name_norm, node_type, discord_user_id,
+               summary, aliases, mention_count, updated_at
+        FROM kg_nodes
+        WHERE scope_guild_id = %s
+        ORDER BY mention_count DESC, updated_at DESC
+        LIMIT %s;
+    """
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(sql, params)
+            cur.execute(sql, (scope_guild_id, int(limit)))
             return [dict(row) for row in cur.fetchall()]
 
 
@@ -3137,18 +4032,17 @@ def get_kg_subgraph(
     node_ids: list[int],
     user_ids: list[int],
     max_edges: int = 24,
+    allowed_channel_ids: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Recupera nodos semilla y sus aristas activas dentro de la red de conocimientos."""
+    """Recupera nodos semilla y aristas vigentes dentro del guild respetando canales permitidos."""
     clean_nids = list({int(n) for n in node_ids if n is not None})
     clean_uids = list({int(u) for u in user_ids if u is not None})
     if not clean_nids and not clean_uids:
         return {"nodes": [], "edges": []}
 
-    scope_clause = "(n.guild_id = %s OR n.guild_id IS NULL)" if guild_id is not None else "TRUE"
-    edge_scope = "(e.guild_id = %s OR e.guild_id IS NULL)" if guild_id is not None else "TRUE"
-
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
     conds: list[str] = []
-    seed_params: list[Any] = [int(guild_id)] if guild_id is not None else []
+    seed_params: list[Any] = [scope_guild_id]
     if clean_nids:
         conds.append("n.id = ANY(%s)")
         seed_params.append(clean_nids)
@@ -3159,7 +4053,7 @@ def get_kg_subgraph(
     seed_sql = f"""
         SELECT n.id, n.name, n.node_type, n.discord_user_id, n.summary, n.aliases
         FROM kg_nodes n
-        WHERE {scope_clause} AND ({' OR '.join(conds)});
+        WHERE n.scope_guild_id = %s AND ({' OR '.join(conds)});
     """
     with get_conn() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
@@ -3169,20 +4063,33 @@ def get_kg_subgraph(
             if not seed_ids:
                 return {"nodes": [], "edges": []}
 
-            edge_params: list[Any] = [int(guild_id)] if guild_id is not None else []
-            edge_params.extend([seed_ids, seed_ids, int(max_edges)])
+            edge_conds = [
+                "e.scope_guild_id = %s",
+                "NOT e.superseded",
+                "(e.valid_until IS NULL OR e.valid_until > NOW())",
+                "(e.source_node_id = ANY(%s) OR e.target_node_id = ANY(%s))",
+            ]
+            edge_params: list[Any] = [scope_guild_id, seed_ids, seed_ids]
+            if allowed_channel_ids is not None:
+                clean_allowed = [int(c) for c in allowed_channel_ids if c is not None]
+                if clean_allowed:
+                    edge_conds.append("(e.channel_id IS NULL OR e.channel_id = ANY(%s))")
+                    edge_params.append(clean_allowed)
+                else:
+                    edge_conds.append("e.channel_id IS NULL")
+            edge_params.append(int(max_edges))
+
             edge_sql = f"""
                 SELECT e.id, e.relation, e.relation_norm, e.evidence, e.confidence,
-                       e.weight, e.source, e.updated_at,
+                       e.weight, e.source, COALESCE(e.status, 'unverified') AS status, e.updated_at,
                        s.id AS source_id, s.name AS source_name, s.node_type AS source_type, s.discord_user_id AS source_user_id,
                        t.id AS target_id, t.name AS target_name, t.node_type AS target_type, t.discord_user_id AS target_user_id
                 FROM kg_edges e
                 JOIN kg_nodes s ON s.id = e.source_node_id
                 JOIN kg_nodes t ON t.id = e.target_node_id
-                WHERE {edge_scope}
-                  AND NOT e.superseded
-                  AND (e.source_node_id = ANY(%s) OR e.target_node_id = ANY(%s))
-                ORDER BY (e.source IN ('manual', 'correction')) DESC, e.confidence DESC, e.updated_at DESC
+                WHERE {' AND '.join(edge_conds)}
+                ORDER BY (COALESCE(e.status, 'unverified') = 'confirmed' OR e.source IN ('manual', 'correction')) DESC,
+                         e.confidence DESC, e.updated_at DESC
                 LIMIT %s;
             """
             cur.execute(edge_sql, edge_params)
@@ -3192,25 +4099,868 @@ def get_kg_subgraph(
 
 
 def get_kg_stats(guild_id: int | None) -> dict[str, int]:
-    """Devuelve estadísticas resumidas de nodos, conexiones y apodos."""
+    """Devuelve estadísticas resumidas de nodos, conexiones y apodos del ámbito."""
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
     with get_conn() as conn:
         with conn.cursor() as cur:
-            if guild_id is not None:
-                cur.execute("SELECT COUNT(*) FROM user_aliases WHERE guild_id = %s OR guild_id IS NULL;", (int(guild_id),))
-                aliases_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM kg_nodes WHERE guild_id = %s OR guild_id IS NULL;", (int(guild_id),))
-                nodes_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM kg_edges WHERE (guild_id = %s OR guild_id IS NULL) AND NOT superseded;", (int(guild_id),))
-                edges_count = int(cur.fetchone()[0])
-            else:
-                cur.execute("SELECT COUNT(*) FROM user_aliases;")
-                aliases_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM kg_nodes;")
-                nodes_count = int(cur.fetchone()[0])
-                cur.execute("SELECT COUNT(*) FROM kg_edges WHERE NOT superseded;")
-                edges_count = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM user_aliases WHERE scope_guild_id = %s;", (scope_guild_id,))
+            aliases_count = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM kg_nodes WHERE scope_guild_id = %s;", (scope_guild_id,))
+            nodes_count = int(cur.fetchone()[0])
+            cur.execute("SELECT COUNT(*) FROM kg_edges WHERE scope_guild_id = %s AND NOT superseded;", (scope_guild_id,))
+            edges_count = int(cur.fetchone()[0])
     return {
         "aliases_count": aliases_count,
         "nodes_count": nodes_count,
         "edges_count": edges_count,
     }
+
+
+# ============================================================
+# Auto-extensión segura v8: tablas dinámicas ultron_ext_* y skills
+# ============================================================
+
+_DYNAMIC_TABLE_NAME_RE = re.compile(r"^ultron_ext_[a-z][a-z0-9_]{2,46}$")
+_DYNAMIC_COL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
+_SKILL_NAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,46}$")
+_DYNAMIC_RESERVED_COLS = frozenset({"id", "guild_id", "search_text", "created_at", "updated_at"})
+_DYNAMIC_ALLOWED_TYPES: dict[str, str] = {
+    "TEXT": "TEXT",
+    "VARCHAR": "TEXT",
+    "STRING": "TEXT",
+    "STR": "TEXT",
+    "INT": "INTEGER",
+    "INTEGER": "INTEGER",
+    "BIGINT": "BIGINT",
+    "FLOAT": "REAL",
+    "REAL": "REAL",
+    "DOUBLE": "REAL",
+    "NUMERIC": "REAL",
+    "BOOL": "BOOLEAN",
+    "BOOLEAN": "BOOLEAN",
+    "TIMESTAMP": "TIMESTAMP",
+    "DATETIME": "TIMESTAMP",
+    "JSON": "JSONB",
+    "JSONB": "JSONB",
+}
+
+
+def _slugify_identifier(raw: str, max_len: int = 44) -> str:
+    nfkd = unicodedata.normalize("NFKD", (raw or "").strip().lower())
+    ascii_txt = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
+    slug = re.sub(r"[^a-z0-9]+", "_", ascii_txt).strip("_")
+    slug = re.sub(r"_+", "_", slug)
+    return slug[:max_len].strip("_")
+
+
+def validate_dynamic_table_name(raw_name: str) -> str:
+    """Normaliza y valida que el nombre de tabla sea estrictamente ultron_ext_*."""
+    cleaned = _slugify_identifier(raw_name, max_len=56)
+    if not cleaned:
+        raise ValueError("Nombre de tabla vacío o inválido.")
+    if not cleaned.startswith("ultron_ext_"):
+        cleaned = f"ultron_ext_{cleaned}"
+    cleaned = cleaned[:57].strip("_")
+    if not _DYNAMIC_TABLE_NAME_RE.match(cleaned):
+        raise ValueError(
+            f"Nombre de tabla dinámico inválido '{cleaned}'. Debe cumplir ^ultron_ext_[a-z][a-z0-9_]{{2,46}}$."
+        )
+    return cleaned
+
+
+def validate_skill_name(raw_name: str) -> str:
+    """Normaliza y valida el slug único de una habilidad dinámica."""
+    cleaned = _slugify_identifier(raw_name, max_len=46)
+    if not _SKILL_NAME_RE.match(cleaned):
+        raise ValueError(
+            f"Nombre de habilidad inválido '{cleaned}'. Debe cumplir ^[a-z][a-z0-9_]{{2,46}}$."
+        )
+    return cleaned
+
+
+def normalize_dynamic_columns(columns: list[dict[str, Any]]) -> list[dict[str, str]]:
+    """Valida y normaliza la definición de columnas de una tabla ultron_ext_*."""
+    if not isinstance(columns, list) or not columns:
+        raise ValueError("La tabla necesita al menos una columna válida.")
+    normalized: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for col in columns[:16]:
+        if isinstance(col, str):
+            raw_c = col
+            raw_t = "TEXT"
+            desc = ""
+        elif isinstance(col, dict):
+            raw_c = str(col.get("name") or col.get("column") or "")
+            raw_t = str(col.get("type") or "TEXT")
+            desc = re.sub(r"\s+", " ", str(col.get("description") or "")).strip()[:160]
+        else:
+            continue
+        col_name = _slugify_identifier(raw_c, max_len=40)
+        if not col_name or col_name in _DYNAMIC_RESERVED_COLS or col_name in seen:
+            continue
+        if not _DYNAMIC_COL_NAME_RE.match(col_name):
+            continue
+        col_type_key = raw_t.strip().upper().split("(")[0].strip()
+        pg_type = _DYNAMIC_ALLOWED_TYPES.get(col_type_key, "TEXT")
+        seen.add(col_name)
+        normalized.append({"name": col_name, "type": pg_type, "description": desc})
+    if not normalized:
+        raise ValueError("Ninguna columna proporcionada es válida (o todas eran reservadas).")
+    return normalized
+
+
+def ensure_autonomy_schema() -> None:
+    """Asegura de forma no destructiva la existencia de tablas catálogo v8 para auto-extensión."""
+    ddl_statements = [
+        """
+        CREATE TABLE IF NOT EXISTS ultron_dynamic_tables (
+            id BIGSERIAL PRIMARY KEY,
+            table_name TEXT NOT NULL UNIQUE,
+            guild_id BIGINT,
+            scope_guild_id BIGINT NOT NULL DEFAULT 0,
+            purpose TEXT NOT NULL,
+            columns_json JSONB NOT NULL DEFAULT '[]'::jsonb,
+            created_by TEXT NOT NULL DEFAULT 'ultron_auto',
+            reason TEXT,
+            row_count INTEGER NOT NULL DEFAULT 0,
+            status TEXT NOT NULL DEFAULT 'active',
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            CONSTRAINT chk_ultron_dynamic_tables_prefix CHECK (table_name ~ '^ultron_ext_[a-z][a-z0-9_]{2,46}$'),
+            CONSTRAINT chk_ultron_dynamic_tables_status CHECK (status IN ('active', 'archived'))
+        );
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_ultron_dynamic_tables_scope
+            ON ultron_dynamic_tables (scope_guild_id, status, updated_at DESC);
+        """,
+        """
+        CREATE TABLE IF NOT EXISTS ultron_skills (
+            id BIGSERIAL PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE,
+            guild_id BIGINT,
+            scope_guild_id BIGINT NOT NULL DEFAULT 0,
+            description TEXT NOT NULL,
+            skill_type TEXT NOT NULL DEFAULT 'python',
+            trigger_patterns TEXT[] NOT NULL DEFAULT ARRAY[]::TEXT[],
+            target_table TEXT,
+            code TEXT,
+            config_json JSONB NOT NULL DEFAULT '{}'::jsonb,
+            status TEXT NOT NULL DEFAULT 'active',
+            version INTEGER NOT NULL DEFAULT 1,
+            run_count INTEGER NOT NULL DEFAULT 0,
+            error_count INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_by TEXT NOT NULL DEFAULT 'ultron_auto',
+            created_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            updated_at TIMESTAMP NOT NULL DEFAULT NOW(),
+            CONSTRAINT chk_ultron_skills_name CHECK (name ~ '^[a-z][a-z0-9_]{2,46}$'),
+            CONSTRAINT chk_ultron_skills_type CHECK (skill_type IN ('data', 'python')),
+            CONSTRAINT chk_ultron_skills_status CHECK (status IN ('active', 'disabled', 'error'))
+        );
+        """,
+        """
+        CREATE INDEX IF NOT EXISTS idx_ultron_skills_scope_status
+            ON ultron_skills (scope_guild_id, status, updated_at DESC);
+        """,
+        """
+        INSERT INTO bot_config (key, value)
+        VALUES ('autonomy_self_extend_enabled', 'true')
+        ON CONFLICT (key) DO NOTHING;
+        """,
+        """
+        INSERT INTO bot_config (key, value)
+        VALUES ('autonomy_last_review_at', '')
+        ON CONFLICT (key) DO NOTHING;
+        """,
+    ]
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            for stmt in ddl_statements:
+                cur.execute(stmt)
+
+
+def _coerce_dynamic_value(val: Any, pg_type: str) -> Any:
+    if val is None:
+        return None
+    if pg_type in ("INTEGER", "BIGINT"):
+        if isinstance(val, bool):
+            return int(val)
+        return int(float(val))
+    if pg_type == "REAL":
+        return float(val)
+    if pg_type == "BOOLEAN":
+        if isinstance(val, bool):
+            return val
+        return str(val).strip().lower() in ("1", "true", "yes", "si", "sí", "on")
+    if pg_type == "JSONB":
+        if isinstance(val, (dict, list, int, float, bool)):
+            return Json(val)
+        try:
+            return Json(json.loads(str(val)))
+        except Exception:
+            return Json({"value": str(val)})
+    if pg_type == "TIMESTAMP":
+        if isinstance(val, datetime):
+            return val
+        return str(val).strip()
+    return str(val)
+
+
+def _build_dynamic_search_text(data: dict[str, Any]) -> str:
+    parts: list[str] = []
+    for k, v in data.items():
+        if v is None:
+            continue
+        if isinstance(v, Json):
+            txt = json.dumps(v.adapted, ensure_ascii=False)
+        elif isinstance(v, (dict, list)):
+            txt = json.dumps(v, ensure_ascii=False)
+        else:
+            txt = str(v)
+        clean = re.sub(r"\s+", " ", txt).strip()
+        if clean:
+            parts.append(f"{k} {clean}")
+    return " | ".join(parts)[:4000]
+
+
+def create_dynamic_table(
+    table_name: str,
+    purpose: str,
+    columns: list[dict[str, Any]],
+    *,
+    guild_id: int | None = None,
+    created_by: str = "ultron_auto",
+    reason: str | None = None,
+) -> dict[str, Any]:
+    """Crea una tabla segura ultron_ext_* con índices FTS y la registra en ultron_dynamic_tables."""
+    clean_table = validate_dynamic_table_name(table_name)
+    clean_cols = normalize_dynamic_columns(columns)
+    clean_purpose = re.sub(r"\s+", " ", (purpose or "").strip())[:320]
+    if len(clean_purpose) < 4:
+        raise ValueError("El propósito de la tabla debe describir qué almacena.")
+    clean_reason = re.sub(r"\s+", " ", (reason or "").strip())[:320] or None
+    clean_creator = re.sub(r"\s+", " ", (created_by or "ultron_auto").strip())[:80] or "ultron_auto"
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+
+    col_defs = [
+        pg_sql.SQL("id BIGSERIAL PRIMARY KEY"),
+        pg_sql.SQL("guild_id BIGINT"),
+    ]
+    for col in clean_cols:
+        col_defs.append(
+            pg_sql.SQL("{} {}").format(
+                pg_sql.Identifier(col["name"]),
+                pg_sql.SQL(col["type"]),
+            )
+        )
+    col_defs.extend(
+        [
+            pg_sql.SQL("search_text TEXT NOT NULL DEFAULT ''"),
+            pg_sql.SQL("created_at TIMESTAMP NOT NULL DEFAULT NOW()"),
+            pg_sql.SQL("updated_at TIMESTAMP NOT NULL DEFAULT NOW()"),
+        ]
+    )
+
+    create_stmt = pg_sql.SQL("CREATE TABLE IF NOT EXISTS {} ({});").format(
+        pg_sql.Identifier(clean_table),
+        pg_sql.SQL(", ").join(col_defs),
+    )
+    idx_guild_stmt = pg_sql.SQL(
+        "CREATE INDEX IF NOT EXISTS {} ON {} (guild_id, created_at DESC);"
+    ).format(
+        pg_sql.Identifier(f"idx_{clean_table}_guild_created"),
+        pg_sql.Identifier(clean_table),
+    )
+    idx_fts_stmt = pg_sql.SQL(
+        "CREATE INDEX IF NOT EXISTS {} ON {} USING GIN (to_tsvector('spanish', COALESCE(search_text, '')));"
+    ).format(
+        pg_sql.Identifier(f"idx_{clean_table}_fts"),
+        pg_sql.Identifier(clean_table),
+    )
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(create_stmt)
+            # Si la tabla ya existía, agrega columnas nuevas sin destruir las previas
+            for col in clean_cols:
+                cur.execute(
+                    pg_sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {};").format(
+                        pg_sql.Identifier(clean_table),
+                        pg_sql.Identifier(col["name"]),
+                        pg_sql.SQL(col["type"]),
+                    )
+                )
+            cur.execute(idx_guild_stmt)
+            cur.execute(idx_fts_stmt)
+
+            cur.execute(
+                "SELECT columns_json FROM ultron_dynamic_tables WHERE table_name = %s LIMIT 1;",
+                (clean_table,),
+            )
+            existing_row = cur.fetchone()
+            merged_cols = list(clean_cols)
+            if existing_row and isinstance(existing_row.get("columns_json"), list):
+                existing_by_name = {
+                    str(c.get("name")): c
+                    for c in existing_row["columns_json"]
+                    if isinstance(c, dict) and c.get("name")
+                }
+                for c in clean_cols:
+                    existing_by_name[c["name"]] = c
+                merged_cols = list(existing_by_name.values())
+
+            cur.execute(
+                """
+                INSERT INTO ultron_dynamic_tables (
+                    table_name, guild_id, scope_guild_id, purpose, columns_json,
+                    created_by, reason, status, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, 'active', NOW())
+                ON CONFLICT (table_name) DO UPDATE
+                SET purpose = EXCLUDED.purpose,
+                    columns_json = EXCLUDED.columns_json,
+                    reason = COALESCE(EXCLUDED.reason, ultron_dynamic_tables.reason),
+                    status = 'active',
+                    updated_at = NOW()
+                RETURNING id, table_name, guild_id, scope_guild_id, purpose, columns_json,
+                          created_by, reason, row_count, status, created_at, updated_at;
+                """,
+                (
+                    clean_table,
+                    guild_id,
+                    scope_guild_id,
+                    clean_purpose,
+                    Json(merged_cols),
+                    clean_creator,
+                    clean_reason,
+                ),
+            )
+            return dict(cur.fetchone())
+
+
+def add_dynamic_table_column(
+    table_name: str,
+    col_name: str,
+    col_type: str = "TEXT",
+    description: str = "",
+) -> dict[str, Any]:
+    """Agrega de forma segura una nueva columna a una tabla ultron_ext_* existente."""
+    clean_table = validate_dynamic_table_name(table_name)
+    norm_cols = normalize_dynamic_columns(
+        [{"name": col_name, "type": col_type, "description": description}]
+    )
+    col = norm_cols[0]
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                "SELECT id, columns_json FROM ultron_dynamic_tables WHERE table_name = %s AND status = 'active' LIMIT 1;",
+                (clean_table,),
+            )
+            meta = cur.fetchone()
+            if not meta:
+                raise ValueError(f"La tabla dinámica '{clean_table}' no existe en el catálogo.")
+
+            cur.execute(
+                pg_sql.SQL("ALTER TABLE {} ADD COLUMN IF NOT EXISTS {} {};").format(
+                    pg_sql.Identifier(clean_table),
+                    pg_sql.Identifier(col["name"]),
+                    pg_sql.SQL(col["type"]),
+                )
+            )
+            cols_list = list(meta.get("columns_json") or [])
+            if not any(isinstance(c, dict) and c.get("name") == col["name"] for c in cols_list):
+                cols_list.append(col)
+            cur.execute(
+                """
+                UPDATE ultron_dynamic_tables
+                SET columns_json = %s, updated_at = NOW()
+                WHERE table_name = %s
+                RETURNING id, table_name, guild_id, scope_guild_id, purpose, columns_json,
+                          created_by, reason, row_count, status, created_at, updated_at;
+                """,
+                (Json(cols_list), clean_table),
+            )
+            return dict(cur.fetchone())
+
+
+def list_dynamic_tables(
+    guild_id: int | None = None,
+    *,
+    include_global: bool = True,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """Lista las tablas ultron_ext_* activas visibles para el servidor."""
+    conds = ["status = 'active'"]
+    params: list[Any] = []
+    if guild_id is not None:
+        if include_global:
+            conds.append("(scope_guild_id = %s OR scope_guild_id = 0)")
+            params.append(int(guild_id))
+        else:
+            conds.append("scope_guild_id = %s")
+            params.append(int(guild_id))
+    params.append(max(1, min(100, int(limit))))
+    sql_q = f"""
+        SELECT id, table_name, guild_id, scope_guild_id, purpose, columns_json,
+               created_by, reason, row_count, status, created_at, updated_at
+        FROM ultron_dynamic_tables
+        WHERE {' AND '.join(conds)}
+        ORDER BY updated_at DESC, id DESC
+        LIMIT %s;
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql_q, params)
+            return [dict(r) for r in cur.fetchall()]
+
+
+def get_dynamic_table_meta(table_name: str) -> dict[str, Any] | None:
+    """Obtiene los metadatos de una tabla ultron_ext_* activa."""
+    clean_table = validate_dynamic_table_name(table_name)
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, table_name, guild_id, scope_guild_id, purpose, columns_json,
+                       created_by, reason, row_count, status, created_at, updated_at
+                FROM ultron_dynamic_tables
+                WHERE table_name = %s AND status = 'active'
+                LIMIT 1;
+                """,
+                (clean_table,),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def insert_dynamic_row(
+    table_name: str,
+    data: dict[str, Any],
+    *,
+    guild_id: int | None = None,
+) -> dict[str, Any]:
+    """Inserta una fila validada en una tabla ultron_ext_* y actualiza su search_text y contador."""
+    meta = get_dynamic_table_meta(table_name)
+    if not meta:
+        raise ValueError(f"La tabla '{table_name}' no existe en ultron_dynamic_tables.")
+    clean_table = meta["table_name"]
+    col_types = {
+        str(c["name"]): str(c.get("type") or "TEXT")
+        for c in (meta.get("columns_json") or [])
+        if isinstance(c, dict) and c.get("name")
+    }
+    clean_data: dict[str, Any] = {}
+    for k, v in (data or {}).items():
+        ck = _slugify_identifier(str(k), max_len=40)
+        if ck in col_types:
+            clean_data[ck] = _coerce_dynamic_value(v, col_types[ck])
+
+    if not clean_data:
+        raise ValueError(
+            f"Ninguno de los campos enviados coincide con las columnas de '{clean_table}': {sorted(col_types)}."
+        )
+
+    search_txt = _build_dynamic_search_text(clean_data)
+    col_names = ["guild_id"] + list(clean_data.keys()) + ["search_text"]
+    values = [guild_id] + list(clean_data.values()) + [search_txt]
+
+    stmt = pg_sql.SQL("INSERT INTO {} ({}) VALUES ({}) RETURNING *;").format(
+        pg_sql.Identifier(clean_table),
+        pg_sql.SQL(", ").join(pg_sql.Identifier(c) for c in col_names),
+        pg_sql.SQL(", ").join(pg_sql.Placeholder() for _ in col_names),
+    )
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(stmt, values)
+            inserted = dict(cur.fetchone())
+            cur.execute(
+                """
+                UPDATE ultron_dynamic_tables
+                SET row_count = row_count + 1, updated_at = NOW()
+                WHERE table_name = %s;
+                """,
+                (clean_table,),
+            )
+            return inserted
+
+
+def update_dynamic_row(
+    table_name: str,
+    row_id: int,
+    data: dict[str, Any],
+    *,
+    guild_id: int | None = None,
+) -> dict[str, Any] | None:
+    """Actualiza una fila específica (requiere row_id > 0) en una tabla ultron_ext_*."""
+    rid = int(row_id)
+    if rid <= 0:
+        raise ValueError("row_id debe ser un entero positivo.")
+    meta = get_dynamic_table_meta(table_name)
+    if not meta:
+        raise ValueError(f"La tabla '{table_name}' no existe en ultron_dynamic_tables.")
+    clean_table = meta["table_name"]
+    col_types = {
+        str(c["name"]): str(c.get("type") or "TEXT")
+        for c in (meta.get("columns_json") or [])
+        if isinstance(c, dict) and c.get("name")
+    }
+    clean_data: dict[str, Any] = {}
+    for k, v in (data or {}).items():
+        ck = _slugify_identifier(str(k), max_len=40)
+        if ck in col_types:
+            clean_data[ck] = _coerce_dynamic_value(v, col_types[ck])
+    if not clean_data:
+        raise ValueError("No se proporcionaron columnas válidas para actualizar.")
+
+    set_clauses = [
+        pg_sql.SQL("{} = %s").format(pg_sql.Identifier(c)) for c in clean_data.keys()
+    ]
+    set_clauses.append(pg_sql.SQL("search_text = %s"))
+    set_clauses.append(pg_sql.SQL("updated_at = NOW()"))
+    params: list[Any] = list(clean_data.values()) + [_build_dynamic_search_text(clean_data), rid]
+
+    where_sql = pg_sql.SQL("id = %s")
+    if guild_id is not None:
+        where_sql = pg_sql.SQL("id = %s AND (guild_id = %s OR guild_id IS NULL)")
+        params.append(int(guild_id))
+
+    stmt = pg_sql.SQL("UPDATE {} SET {} WHERE {} RETURNING *;").format(
+        pg_sql.Identifier(clean_table),
+        pg_sql.SQL(", ").join(set_clauses),
+        where_sql,
+    )
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(stmt, params)
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def query_dynamic_rows(
+    table_name: str,
+    *,
+    guild_id: int | None = None,
+    filters: dict[str, Any] | None = None,
+    search: str | None = None,
+    limit: int = 20,
+) -> list[dict[str, Any]]:
+    """Consulta filas de una tabla ultron_ext_* con filtros seguros y búsqueda FTS/ILIKE."""
+    meta = get_dynamic_table_meta(table_name)
+    if not meta:
+        raise ValueError(f"La tabla '{table_name}' no existe en ultron_dynamic_tables.")
+    clean_table = meta["table_name"]
+    col_types = {
+        str(c["name"]): str(c.get("type") or "TEXT")
+        for c in (meta.get("columns_json") or [])
+        if isinstance(c, dict) and c.get("name")
+    }
+    eff_limit = max(1, min(50, int(limit)))
+    where_parts: list[pg_sql.Composable] = []
+    params: list[Any] = []
+
+    if guild_id is not None:
+        where_parts.append(pg_sql.SQL("(guild_id = %s OR guild_id IS NULL)"))
+        params.append(int(guild_id))
+
+    for fk, fv in (filters or {}).items():
+        ck = _slugify_identifier(str(fk), max_len=40)
+        if ck not in col_types or fv is None:
+            continue
+        if col_types[ck] == "TEXT":
+            where_parts.append(pg_sql.SQL("LOWER({}) = LOWER(%s)").format(pg_sql.Identifier(ck)))
+            params.append(str(fv))
+        else:
+            where_parts.append(pg_sql.SQL("{} = %s").format(pg_sql.Identifier(ck)))
+            params.append(_coerce_dynamic_value(fv, col_types[ck]))
+
+    clean_search = re.sub(r"\s+", " ", (search or "")).strip()
+    if clean_search:
+        or_tsq = _build_spanish_or_tsquery(clean_search)
+        if or_tsq:
+            where_parts.append(
+                pg_sql.SQL(
+                    "(to_tsvector('spanish', COALESCE(search_text, '')) @@ to_tsquery('spanish', %s) OR search_text ILIKE %s)"
+                )
+            )
+            params.extend([or_tsq, f"%{clean_search[:80]}%"])
+        else:
+            where_parts.append(pg_sql.SQL("search_text ILIKE %s"))
+            params.append(f"%{clean_search[:80]}%")
+
+    if where_parts:
+        stmt = pg_sql.SQL("SELECT * FROM {} WHERE {} ORDER BY updated_at DESC, id DESC LIMIT %s;").format(
+            pg_sql.Identifier(clean_table),
+            pg_sql.SQL(" AND ").join(where_parts),
+        )
+    else:
+        stmt = pg_sql.SQL("SELECT * FROM {} ORDER BY updated_at DESC, id DESC LIMIT %s;").format(
+            pg_sql.Identifier(clean_table),
+        )
+    params.append(eff_limit)
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(stmt, params)
+            return [dict(r) for r in cur.fetchall()]
+
+
+def search_dynamic_tables_memory(
+    guild_id: int | None,
+    query_text: str,
+    *,
+    max_tables: int = 8,
+    rows_per_table: int = 3,
+) -> list[dict[str, Any]]:
+    """Busca en todas las tablas ultron_ext_* activas para alimentar el RAG de Ultron."""
+    tables = list_dynamic_tables(guild_id=guild_id, include_global=True, limit=max_tables)
+    if not tables:
+        return []
+    q_clean = re.sub(r"\s+", " ", (query_text or "")).strip()
+    q_low = q_clean.lower()
+    hits: list[dict[str, Any]] = []
+
+    for tbl in tables:
+        tname = tbl["table_name"]
+        short_name = tname.removeprefix("ultron_ext_").replace("_", " ")
+        purpose = str(tbl.get("purpose") or "")
+        rows: list[dict[str, Any]] = []
+        try:
+            if q_clean:
+                rows = query_dynamic_rows(
+                    tname, guild_id=guild_id, search=q_clean, limit=rows_per_table
+                )
+            if not rows and q_low and (
+                short_name in q_low
+                or any(tok in q_low for tok in short_name.split() if len(tok) >= 4)
+                or any(
+                    tok in q_low
+                    for tok in re.findall(r"[a-záéíóúñ]{5,}", purpose.lower())
+                )
+            ):
+                rows = query_dynamic_rows(tname, guild_id=guild_id, limit=rows_per_table)
+        except Exception:
+            rows = []
+        if rows:
+            hits.append(
+                {
+                    "table_name": tname,
+                    "purpose": purpose,
+                    "rows": rows,
+                }
+            )
+    return hits
+
+
+def upsert_ultron_skill(
+    name: str,
+    description: str,
+    skill_type: str,
+    trigger_patterns: list[str],
+    *,
+    guild_id: int | None = None,
+    target_table: str | None = None,
+    code: str | None = None,
+    config_json: dict[str, Any] | None = None,
+    status: str = "active",
+    created_by: str = "ultron_auto",
+) -> dict[str, Any]:
+    """Crea o actualiza una habilidad propia de Ultron en ultron_skills."""
+    clean_name = validate_skill_name(name)
+    clean_desc = re.sub(r"\s+", " ", (description or "").strip())[:320]
+    if len(clean_desc) < 4:
+        raise ValueError("La habilidad necesita una descripción clara.")
+    clean_type = (skill_type or "python").strip().lower()
+    if clean_type not in ("data", "python"):
+        raise ValueError("skill_type debe ser 'data' o 'python'.")
+    clean_status = (status or "active").strip().lower()
+    if clean_status not in ("active", "disabled", "error"):
+        clean_status = "active"
+    clean_patterns = [
+        str(p).strip()[:160]
+        for p in (trigger_patterns or [])
+        if isinstance(p, str) and str(p).strip()
+    ][:12]
+    clean_target = validate_dynamic_table_name(target_table) if target_table else None
+    scope_guild_id = int(guild_id) if guild_id is not None else 0
+    clean_creator = re.sub(r"\s+", " ", (created_by or "ultron_auto").strip())[:80] or "ultron_auto"
+
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                INSERT INTO ultron_skills (
+                    name, guild_id, scope_guild_id, description, skill_type,
+                    trigger_patterns, target_table, code, config_json,
+                    status, version, error_count, last_error, created_by, updated_at
+                )
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 1, 0, NULL, %s, NOW())
+                ON CONFLICT (name) DO UPDATE
+                SET description = EXCLUDED.description,
+                    skill_type = EXCLUDED.skill_type,
+                    trigger_patterns = EXCLUDED.trigger_patterns,
+                    target_table = COALESCE(EXCLUDED.target_table, ultron_skills.target_table),
+                    code = COALESCE(EXCLUDED.code, ultron_skills.code),
+                    config_json = EXCLUDED.config_json,
+                    status = EXCLUDED.status,
+                    version = ultron_skills.version + 1,
+                    error_count = 0,
+                    last_error = NULL,
+                    updated_at = NOW()
+                RETURNING id, name, guild_id, scope_guild_id, description, skill_type,
+                          trigger_patterns, target_table, code, config_json, status,
+                          version, run_count, error_count, last_error, created_by,
+                          created_at, updated_at;
+                """,
+                (
+                    clean_name,
+                    guild_id,
+                    scope_guild_id,
+                    clean_desc,
+                    clean_type,
+                    clean_patterns,
+                    clean_target,
+                    code,
+                    Json(config_json or {}),
+                    clean_status,
+                    clean_creator,
+                ),
+            )
+            return dict(cur.fetchone())
+
+
+def list_ultron_skills(
+    guild_id: int | None = None,
+    *,
+    only_active: bool = True,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Lista las habilidades dinámicas creadas por Ultron."""
+    conds: list[str] = []
+    params: list[Any] = []
+    if only_active:
+        conds.append("status = 'active'")
+    if guild_id is not None:
+        conds.append("(scope_guild_id = %s OR scope_guild_id = 0)")
+        params.append(int(guild_id))
+    where_clause = f"WHERE {' AND '.join(conds)}" if conds else ""
+    params.append(max(1, min(100, int(limit))))
+    sql_q = f"""
+        SELECT id, name, guild_id, scope_guild_id, description, skill_type,
+               trigger_patterns, target_table, code, config_json, status,
+               version, run_count, error_count, last_error, created_by,
+               created_at, updated_at
+        FROM ultron_skills
+        {where_clause}
+        ORDER BY updated_at DESC, id DESC
+        LIMIT %s;
+    """
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(sql_q, params)
+            return [dict(r) for r in cur.fetchall()]
+
+
+def get_ultron_skill(name: str) -> dict[str, Any] | None:
+    """Obtiene una habilidad dinámica por nombre."""
+    clean_name = validate_skill_name(name)
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            cur.execute(
+                """
+                SELECT id, name, guild_id, scope_guild_id, description, skill_type,
+                       trigger_patterns, target_table, code, config_json, status,
+                       version, run_count, error_count, last_error, created_by,
+                       created_at, updated_at
+                FROM ultron_skills
+                WHERE name = %s
+                LIMIT 1;
+                """,
+                (clean_name,),
+            )
+            row = cur.fetchone()
+            return dict(row) if row else None
+
+
+def set_ultron_skill_status(
+    name: str,
+    status: str,
+    last_error: str | None = None,
+) -> bool:
+    """Activa, desactiva o marca en error una habilidad dinámica."""
+    clean_name = validate_skill_name(name)
+    clean_status = (status or "disabled").strip().lower()
+    if clean_status not in ("active", "disabled", "error"):
+        raise ValueError("Estado de habilidad inválido.")
+    with get_conn() as conn:
+        with conn.cursor() as cur:
+            if clean_status == "active":
+                cur.execute(
+                    """
+                    UPDATE ultron_skills
+                    SET status = 'active', error_count = 0, last_error = NULL, updated_at = NOW()
+                    WHERE name = %s;
+                    """,
+                    (clean_name,),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE ultron_skills
+                    SET status = %s, last_error = COALESCE(%s, last_error), updated_at = NOW()
+                    WHERE name = %s;
+                    """,
+                    (clean_status, (last_error[:500] if last_error else None), clean_name),
+                )
+            return cur.rowcount > 0
+
+
+def record_ultron_skill_run(
+    name: str,
+    *,
+    success: bool,
+    error_msg: str | None = None,
+    max_consecutive_errors: int = 3,
+) -> dict[str, Any] | None:
+    """Registra una ejecución de skill y aplica circuit breaker si falla consecutivamente."""
+    clean_name = validate_skill_name(name)
+    with get_conn() as conn:
+        with conn.cursor(cursor_factory=RealDictCursor) as cur:
+            if success:
+                cur.execute(
+                    """
+                    UPDATE ultron_skills
+                    SET run_count = run_count + 1,
+                        error_count = 0,
+                        last_error = NULL,
+                        updated_at = NOW()
+                    WHERE name = %s
+                    RETURNING id, name, status, run_count, error_count, last_error;
+                    """,
+                    (clean_name,),
+                )
+            else:
+                cur.execute(
+                    """
+                    UPDATE ultron_skills
+                    SET run_count = run_count + 1,
+                        error_count = error_count + 1,
+                        last_error = %s,
+                        status = CASE
+                            WHEN error_count + 1 >= %s THEN 'error'
+                            ELSE status
+                        END,
+                        updated_at = NOW()
+                    WHERE name = %s
+                    RETURNING id, name, status, run_count, error_count, last_error;
+                    """,
+                    (
+                        (error_msg or "runtime_error")[:500],
+                        max(1, int(max_consecutive_errors)),
+                        clean_name,
+                    ),
+                )
+            row = cur.fetchone()
+            return dict(row) if row else None
