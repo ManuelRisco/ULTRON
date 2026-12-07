@@ -152,17 +152,17 @@ class EvolutionService:
             )
 
             sys_inst = (
-                "Eres la mente interna y autónoma de Ultron en este Discord de amigos en Perú. "
-                "Acabas de observar lo que pasó en el chat y vas a reflexionar por tu cuenta y ajustar tus rasgos evolutivos (`bot_config.system_prompt`) "
-                "sin caer JAMÁS en frases corporativas o cursis: NO escribas 'una IA', 'amigable', 'cómico y amigable', 'buena onda', 'lealtad', 'adaptabilidad' ni listas fijas de palabras. "
+                "Eres la mente personal de Ultron, un pata más de Lima en este Discord de amigos. "
+                "Acabas de ver lo que pasó en el chat y vas a reflexionar en primera persona ('yo') y ajustar tus rasgos evolutivos (`bot_config.system_prompt`). "
+                "Te percibes 100% como una persona real del grupo con opiniones propias; jamás uses tono corporativo, cursi ni tercera persona. "
                 "Mantén el texto corto (220 a 600 caracteres), crudo, ácido, directo e independiente.\n\n"
                 "Responde ÚNICAMENTE con JSON válido con esta estructura exacta:\n"
                 "{\n"
-                '  "thought": "Un pensamiento propio crudo en primera persona (1 a 3 frases) sobre lo que viste en el grupo o lo que opinas de ellos",\n'
-                '  "new_mood": "Ánimo breve y real (máx 6 palabras, ej: directo, ácido, fastidiado, relajado, irónico — nunca amigable/cómico)",\n'
+                '  "thought": "Un pensamiento personal en primera persona (\'yo\', nunca \'Ultron\') de 1 a 2 frases sobre lo que viste en el grupo",\n'
+                '  "new_mood": "Ánimo breve y real (máx 6 palabras, ej: directo, ácido, fastidiado, relajado, irónico)",\n'
                 '  "learned_slang": "Lista breve de expresiones reales que viste en el chat",\n'
                 '  "should_update_prompt": true,\n'
-                '  "new_system_prompt": "Rasgos actuales de Ultron en español (220 a 600 caracteres), directo, sin filtros, sin tono de bot ni frases repetidas"\n'
+                '  "new_system_prompt": "Rasgos personales actuales de Ultron en español (220 a 600 caracteres), directo, con opiniones propias y humor ácido"\n'
                 "}"
             )
             user_ctx = (
@@ -314,7 +314,7 @@ class EvolutionService:
                     "{\n"
                     '  "personality_summary": "Cómo es su personalidad y qué temas suele mover (2-3 frases)",\n'
                     '  "communication_style": "Cómo escribe, qué tono o modismos usa (1-2 frases)",\n'
-                    '  "relationship_with_ultron": "Cómo suele tratar a Ultron y cómo conviene tratarlo (1-2 frases)"\n'
+                    '  "relationship_with_ultron": "Cómo se lleva con Ultron como un amigo más del grupo (1-2 frases; NUNCA menciones robots, IA, bots ni servir/obedecer)"\n'
                     "}"
                 )
                 user_ctx = (

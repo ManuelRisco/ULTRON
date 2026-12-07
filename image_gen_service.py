@@ -20,6 +20,9 @@ class ImageGenService:
         ollama_base_url: str | None = None,
     ) -> None:
         self.model_id = model_id or os.getenv("IMAGE_GEN_MODEL", "stabilityai/sdxl-turbo")
+        self.default_width = max(256, min(1024, int(os.getenv("IMAGE_GEN_WIDTH", "512") or 512)))
+        self.default_height = max(256, min(1024, int(os.getenv("IMAGE_GEN_HEIGHT", "512") or 512)))
+        self.default_steps = max(1, min(12, int(os.getenv("IMAGE_GEN_STEPS", "4") or 4)))
         raw_base = ollama_base_url or os.getenv(
             "OLLAMA_BASE_URL", "http://localhost:11434/v1"
         )
@@ -142,11 +145,14 @@ class ImageGenService:
         prompt: str,
         openai_client: Any = None,
         chat_model: str | None = None,
-        width: int = 512,
-        height: int = 512,
-        steps: int = 4,
+        width: int | None = None,
+        height: int | None = None,
+        steps: int | None = None,
     ) -> tuple[bytes, str]:
         """Genera una imagen PNG local y devuelve (png_bytes, prompt_usado_en_ingles)."""
+        eff_w = width or self.default_width
+        eff_h = height or self.default_height
+        eff_steps = steps or self.default_steps
         async with self._lock:
             en_prompt = await self.enhance_prompt_with_llm(
                 prompt, openai_client, chat_model
@@ -154,6 +160,6 @@ class ImageGenService:
             async with ollama_client.ollama_slot(priority=ollama_client.PRIORITY_INTERACTIVE):
                 await self._unload_ollama_models()
                 png_bytes = await asyncio.to_thread(
-                    self._run_generation_sync, en_prompt, width, height, steps
+                    self._run_generation_sync, en_prompt, eff_w, eff_h, eff_steps
                 )
             return png_bytes, en_prompt

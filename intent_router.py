@@ -173,8 +173,16 @@ _LINK_MENTION_IS_RE = re.compile(
     r"^(?:(?:apunta|anota|recuerda|sabe)\s+que\s+)?([a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_-]{2,28})\s+es\s+(<@!?\d+>|@[^\s,!?]+)[!.\s]*$",
     re.IGNORECASE,
 )
+_LINK_SAME_PERSON_RE = re.compile(
+    r"^(?:(?:esc[uú]chame|mira|oye|apunta|anota|recuerda|guarda|sabe)\s+(?:que\s+)?)?"
+    r"([a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_.-]{2,28})\s+y\s+([a-zA-Z0-9áéíóúÁÉÍÓÚñÑ_.-]{2,28})\s+"
+    r"son\s+(?:la\s+misma\s+persona|el\s+mismo|lo\s+mismo)\b",
+    re.IGNORECASE,
+)
 _WHO_IS_RE = re.compile(
-    r"^(?:quien\s+(?:es|era)|que\s+sabes\s+(?:de|sobre)|dime\s+(?:quien\s+es|que\s+sabes\s+de))\s+(.+?)[?.\s]*$"
+    r"^(?:(?:dime|di)\s+(?:(?:con\s+[a-z]{4,14}|exactamente|bien|claro)\s+)?)?"
+    r"(?:quien\s+(?:es|era|vendria\s+siendo)|que\s+sabes\s+(?:de|sobre))\s+(.+?)"
+    r"(?:\s+(?:en\s+(?:el\s+|este\s+)?(?:server|servidor|discord|grupo)|aqui|aca))?[?.\s]*$"
 )
 _KG_OVERVIEW_RE = re.compile(
     r"\b(?:red\s+de\s+conocimientos|tu\s+red\s+de\s+conocimientos|quien\s+es\s+quien(?:\s+en\s+(?:el\s+)?(?:server|servidor))?|lista\s+de\s+(?:apodos|alias|identidades))\b"
@@ -225,6 +233,17 @@ _SELF_LIST_EXT_RE = re.compile(
 _SELF_TOGGLE_SKILL_RE = re.compile(
     r"^(?:(desactiva|apaga|deshabilita)|(activa|enciende|habilita))\s+"
     r"(?:la\s+)?(?:funcion|habilidad|skill|modulo)\s+([a-z0-9_ -]{2,48})[!.\s]*$",
+    re.IGNORECASE,
+)
+_REACTIONS_TOGGLE_RE = re.compile(
+    r"^(?:(desactiva|apaga|deshabilita|deja\s+de\s+poner|no\s+pongas|quita)|(activa|enciende|habilita|pon))\s+"
+    r"(?:las?\s+|tus?\s+)?reacciones?(?:\s+(?:automaticas?|contextuales?|con\s+emojis?))?[!.\s]*$"
+    r"|^(no\s+reacciones(?:\s+a\s+mensajes)?)[!.\s]*$",
+    re.IGNORECASE,
+)
+_IMAGE_GEN_TOGGLE_RE = re.compile(
+    r"^(?:(desactiva|apaga|deshabilita)|(activa|enciende|habilita))\s+"
+    r"(?:las?\s+)?(?:generacion\s+de\s+imagenes?|imagenes?)[!.\s]*$",
     re.IGNORECASE,
 )
 
@@ -378,6 +397,16 @@ def detect_natural_intent(
     if _AUTONOMOUS_ON_RE.search(cmd_norm):
         return {"intent": "autonomous_on"}
 
+    m_react_tog = _REACTIONS_TOGGLE_RE.match(cmd_norm)
+    if m_react_tog:
+        enable_flag = bool(m_react_tog.group(2))
+        return {"intent": "toggle_reactions", "enable": enable_flag}
+
+    m_img_tog = _IMAGE_GEN_TOGGLE_RE.match(cmd_norm)
+    if m_img_tog:
+        enable_flag = bool(m_img_tog.group(2))
+        return {"intent": "toggle_image_gen", "enable": enable_flag}
+
     m_toggle_sk = _SELF_TOGGLE_SKILL_RE.match(cmd_norm)
     if m_toggle_sk:
         enable_flag = bool(m_toggle_sk.group(2))
@@ -411,6 +440,13 @@ def detect_natural_intent(
         out = m_teach.group(2).strip()
         if len(inp) >= 2 and len(out) >= 2:
             return {"intent": "teach_example", "input_text": inp, "ideal_response": out}
+
+    m_same_p = _LINK_SAME_PERSON_RE.match(cmd_raw)
+    if m_same_p:
+        name_a = m_same_p.group(1).strip(" .@")
+        name_b = m_same_p.group(2).strip(" .@")
+        if len(name_a) >= 2 and len(name_b) >= 2 and name_a.lower() != name_b.lower():
+            return {"intent": "link_same_person", "name_a": name_a, "name_b": name_b}
 
     m_link_self = _LINK_SELF_ALIAS_RE.match(cmd_raw)
     if m_link_self:

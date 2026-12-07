@@ -153,6 +153,7 @@ def derive_safe_stems(username: str | None, display_name: str | None) -> list[st
                         _add("fabri")
                     elif no_digits.startswith(("fernan", "fernnan")):
                         _add("fernan")
+                        _add("fernando")
                     elif no_digits.startswith("josemar"):
                         _add("josema")
 
@@ -190,33 +191,69 @@ class KnowledgeGraphService:
         users_by_id: dict[int, dict[str, Any]] = {}
         token_to_uids: dict[str, list[int]] = {}
         user_display_aliases: dict[int, list[str]] = {}
+        protected_token_owners: dict[str, set[int]] = {}
 
-        def _index_user_token(tok: str, uid: int) -> None:
+        def _index_user_token(tok: str, uid: int, *, front: bool = False) -> None:
             norm = normalize_text(tok)
             if not norm or len(norm) < 3 or norm in _STOPWORDS:
                 return
             lst = token_to_uids.setdefault(norm, [])
-            if uid not in lst:
+            if uid in lst:
+                if front and lst[0] != uid:
+                    lst.remove(uid)
+                    lst.insert(0, uid)
+            elif front:
+                lst.insert(0, uid)
+            else:
                 lst.append(uid)
 
+        # Pasada 1: nombres oficiales de Discord, stems seguros y aliases manuales confirmados
         for u in users:
             uid = int(u["discord_user_id"])
             users_by_id[uid] = u
             dname = u.get("display_name") or u.get("username") or str(uid)
             uname = u.get("username") or ""
-            _index_user_token(dname, uid)
-            _index_user_token(uname, uid)
+            for official in (dname, uname):
+                n_off = normalize_text(official)
+                if n_off and len(n_off) >= 3 and n_off not in _STOPWORDS:
+                    protected_token_owners.setdefault(n_off, set()).add(uid)
+                _index_user_token(official, uid, front=True)
             for stem in derive_safe_stems(uname, dname):
                 _index_user_token(stem, uid)
 
-            db_aliases = aliases_map.get(uid) or []
             labels: list[str] = []
-            for a in db_aliases:
+            for a in aliases_map.get(uid) or []:
                 al = str(a.get("alias") or "").strip()
-                if al and a.get("alias_type") != "derived" and al not in labels:
+                src = str(a.get("source") or "auto").lower()
+                if not al or "," in al or "|" in al:
+                    continue
+                if src == "manual":
+                    n_al = normalize_text(al)
+                    if n_al and len(n_al) >= 3 and n_al not in _STOPWORDS:
+                        protected_token_owners.setdefault(n_al, set()).add(uid)
+                        _index_user_token(al, uid, front=True)
+                    if al not in labels:
+                        labels.append(al)
+            user_display_aliases[uid] = labels
+
+        # Pasada 2: aliases 'auto' solo si NO colisionan con nombres oficiales/manuales de otro usuario
+        for u in users:
+            uid = int(u["discord_user_id"])
+            labels = user_display_aliases.setdefault(uid, [])
+            for a in aliases_map.get(uid) or []:
+                al = str(a.get("alias") or "").strip()
+                src = str(a.get("source") or "auto").lower()
+                if not al or src == "manual" or "," in al or "|" in al or len(al) > 28:
+                    continue
+                n_al = normalize_text(al)
+                if not n_al or len(n_al) < 3 or n_al in _STOPWORDS:
+                    continue
+                owners = protected_token_owners.get(n_al)
+                if owners and uid not in owners:
+                    continue
+                if a.get("alias_type") != "derived" and al not in labels:
                     labels.append(al)
                 _index_user_token(al, uid)
-            user_display_aliases[uid] = labels
 
         node_token_to_ids: dict[str, list[int]] = {}
         nodes_by_id: dict[int, dict[str, Any]] = {}
@@ -592,13 +629,21 @@ class KnowledgeGraphService:
             edge_strs: list[str] = []
             for e in edges[:18]:
                 rel = str(e.get("relation") or "").replace("_", " ").strip()
+                tgt = str(e.get("target_name") or "").strip()
                 ev = str(e.get("evidence") or "").strip()
-                if poison_edge_re.search(f"{rel} {ev}"):
+                if poison_edge_re.search(f"{rel} {tgt} {ev}"):
                     continue
                 is_conf = e.get("status") == "confirmed" or e.get("source") in ("manual", "correction", "presence")
+                # Nunca inyecta fusiones de identidad ('alter ego' / 'misma persona') generadas en auto sin confirmar
+                if not is_conf and re.search(r"\b(?:alter\s+ego|misma\s+persona|es\s+el\s+mismo)\b", rel, re.IGNORECASE):
+                    continue
+                # Descarta notas largas mal encapsuladas como arista con múltiples @menciones o prefijo conversacional
+                if rel == "dato confirmado" and (
+                    tgt.startswith((",", "no,", "no ")) or tgt.count("@") >= 2
+                ):
+                    continue
                 tag = "[confirmado] " if is_conf else "[sin confirmar] "
-                ev_part = f" ({ev[:60]})" if ev else ""
-                edge_strs.append(f"- {tag}{e['source_name']} -> {rel} -> {e['target_name']}{ev_part}")
+                edge_strs.append(f"- {tag}{e['source_name']} -> {rel} -> {tgt}")
             if edge_strs:
                 lines.append("Red de conocimientos y relaciones del servidor:\n" + "\n".join(edge_strs))
 
@@ -686,11 +731,20 @@ class KnowledgeGraphService:
 
         edges = subgraph.get("edges") or []
         if edges:
-            lines.append("\n**Conexiones en la red de conocimientos:**")
-            for e in edges[:12]:
-                is_conf = e.get("status") == "confirmed" or e.get("source") in ("manual", "correction", "presence")
-                tag = " *(confirmado)*" if is_conf else " *(sin confirmar)*"
-                rel = str(e.get("relation") or "").replace("_", " ")
-                lines.append(f"- **{e['source_name']}** → _{rel}_ → **{e['target_name']}**{tag}")
+            clean_edges = [
+                e for e in edges
+                if str(e.get("source_name") or "").strip().lower() != str(e.get("target_name") or "").strip().lower()
+                and "|" not in str(e.get("source_name") or "")
+                and "|" not in str(e.get("target_name") or "")
+                and str(e.get("source_name") or "").strip().lower() not in ("ultron", "author")
+                and str(e.get("target_name") or "").strip().lower() not in ("ultron", "author")
+            ]
+            if clean_edges:
+                lines.append("\n**Conexiones en la red de conocimientos:**")
+                for e in clean_edges[:12]:
+                    is_conf = e.get("status") == "confirmed" or e.get("source") in ("manual", "correction", "presence")
+                    tag = " *(confirmado)*" if is_conf else " *(sin confirmar)*"
+                    rel = str(e.get("relation") or "").replace("_", " ")
+                    lines.append(f"- **{e['source_name']}** → _{rel}_ → **{e['target_name']}**{tag}")
 
         return "\n".join(lines) if lines else f"No encontré detalles extra para **{clean_q}**."

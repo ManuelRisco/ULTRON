@@ -79,7 +79,8 @@ _TEXT_SPEAK_IN_VOICE_RE = re.compile(
 _NEGATED_SILENCE_RE = re.compile(r"\bno\s+te\s+calles\b")
 _IMAGE_GEN_INTENT_RE = re.compile(
     r"^\s*(?:"
-    r"(?:genera(?:me)?|gen[eé]rame|crea(?:me)?|cr[eé]ame|haz(?:me)?|saca(?:me)?|s[aá]came|pinta(?:me)?|p[ií]ntame|dise[nñ]a(?:me)?)"
+    r"(?:genera(?:me)?|gen[eé]rame|crea(?:me)?|cr[eé]ame|haz(?:me)?|saca(?:me)?|s[aá]came|"
+    r"pinta(?:me)?|p[ií]ntame|dise[nñ]a(?:me)?|mu[eé]stra(?:me)?|m[aá]nda(?:me)?)"
     r"\s+(?:una?\s+)?(?:imagen|foto|dibujo|ilustraci[oó]n|arte|meme|retrato|logo|fondo|wallpaper)"
     r"(?:\s+(?:de|sobre|con|donde))?\s+"
     r"|"
@@ -90,7 +91,7 @@ _IMAGE_GEN_INTENT_RE = re.compile(
 )
 _IMAGE_GEN_POLITE_INF_RE = re.compile(
     r"^\s*(?:"
-    r"(?:generar|generes|crear|crees|hacer|hagas|sacar|saques|pintar|pintes|dise[nñ]ar|dise[nñ]es)"
+    r"(?:generar|generes|crear|crees|hacer|hagas|sacar|saques|pintar|pintes|dise[nñ]ar|dise[nñ]es|mostrar|muestres|mandar|mandes)"
     r"\s+(?:una?\s+)?(?:imagen|foto|dibujo|ilustraci[oó]n|arte|meme|retrato|logo|fondo|wallpaper)"
     r"(?:\s+(?:de|sobre|con|donde))?\s+"
     r"|"
@@ -98,6 +99,18 @@ _IMAGE_GEN_POLITE_INF_RE = re.compile(
     r"(?:\s+(?:una?\s+)?(?:imagen|foto|dibujo|ilustraci[oó]n|meme)(?:\s+(?:de|sobre|con|donde))?)?\s+"
     r")(.+)$",
     re.IGNORECASE | re.DOTALL,
+)
+_REACTION_HIGH_SIGNAL_RE = re.compile(
+    r"(?:\b(?:j+a+j+[ja]*|x+d+|lmao|wtf|bruh|mentira|falso|cap|humo|floro|puro\s+floro|"
+    r"cumplea[ñn]os|feliz\s+cumple|ganamos|gan[eé]|perdimos|perd[ií]|me\s+mor[ií]|"
+    r"cagado|cagada|ctm|ctmr|ptm|palta|roche|fino|brutal|epico|[eé]pico|god|goat|basado|"
+    r"funado|turbio|sospechoso|sus|rip|triste|chisme|chismesito|leyenda|crack|f\s+en\s+el\s+chat)\b"
+    r"|[!?]{2,})",
+    re.IGNORECASE,
+)
+_REACTION_SKIP_RE = re.compile(
+    r"^(?:ok(?:ay)?|si+|sí+|no+|ya+|bueno|hola|hey|alo|al[oó]|que|qu[eé]|eh|hmm+|aja|aj[aá]|dale|listo)[.!?\s]*$",
+    re.IGNORECASE,
 )
 _FILLER_ONLY_RE = re.compile(
     r"^(?:j+a+j+[ja]*|x+d+|lol|lmao|ok(?:ay)?|si+|sí+|no+|ya+|f+|gg+|wdym|wtf|bro+|bruh|mano+|causa+|[?.!,…\s]+)+$",
@@ -131,9 +144,74 @@ _CONVERSATION_CLOSER_RE = re.compile(
     r"ya\s+vuelvo|vuelvo\s+luego|nada\s+mas|ahi\s+nos\s+vemos)[!.\s]*$",
     re.IGNORECASE,
 )
-_LEADING_CALL_PREFIX_RE = re.compile(
-    r"^(?:(?:oye|ey|hey|hola|oe|che|weon|wn|wena|bro|mano|causa)\s+)?([a-z0-9_]{3,24})\b",
+_LEADING_EXPLICIT_CALL_RE = re.compile(
+    r"^(?:oye|ey|hey|hola|oe|che|weon|wevon|wn|wena|bro|mano|causa)\s+([a-z0-9_]{3,24})\b",
     re.IGNORECASE,
+)
+_LEADING_NAME_VOCATIVE_RE = re.compile(
+    r"^([a-z0-9_]{3,24})(?:\s*([,;:!?]+)|\s+([a-z0-9_]+)|$)",
+    re.IGNORECASE,
+)
+_DIRECT_SECOND_PERSON_NEXT_WORDS = frozenset(
+    {
+        "ven",
+        "vente",
+        "mira",
+        "pasa",
+        "pasame",
+        "manda",
+        "mandame",
+        "juegas",
+        "jugamos",
+        "entras",
+        "entra",
+        "sube",
+        "baja",
+        "sal",
+        "vas",
+        "vienes",
+        "eres",
+        "estas",
+        "tienes",
+        "puedes",
+        "quieres",
+        "sabes",
+        "haces",
+        "dices",
+        "dime",
+        "habla",
+        "hablame",
+        "responde",
+        "contesta",
+        "calla",
+        "callate",
+        "deja",
+        "pon",
+        "saca",
+        "toma",
+        "revisa",
+        "checa",
+        "fijate",
+        "escucha",
+        "ayuda",
+        "ayudame",
+        "te",
+        "tu",
+        "bro",
+        "mano",
+        "causa",
+        "weon",
+        "wevon",
+        "wn",
+        "ctm",
+        "ctmr",
+        "ptm",
+        "hola",
+        "oe",
+        "oye",
+        "hey",
+        "ey",
+    }
 )
 _COMMON_NON_NAME_WORDS = frozenset(
     {
@@ -333,16 +411,32 @@ def _is_addressed_to_another_member(
     guild: discord.Guild | None,
     author_id: int,
     bot_user_id: int | None,
+    *,
+    allow_bare_name_answer: bool = False,
 ) -> bool:
+    """Detecta si el mensaje se dirige EN VOCATIVO a otro humano (no si solo habla DE él en 3ra persona)."""
     if guild is None:
         return False
     norm = _normalize_intent_text(cleaned_content)
     if not norm:
         return False
-    m_lead = _LEADING_CALL_PREFIX_RE.match(norm)
-    if not m_lead:
-        return False
-    token = m_lead.group(1).lower()
+
+    explicit_call = False
+    token = ""
+    punct = ""
+    next_word = ""
+    m_exp = _LEADING_EXPLICIT_CALL_RE.match(norm)
+    if m_exp:
+        explicit_call = True
+        token = m_exp.group(1).lower()
+    else:
+        m_voc = _LEADING_NAME_VOCATIVE_RE.match(norm)
+        if not m_voc:
+            return False
+        token = m_voc.group(1).lower()
+        punct = (m_voc.group(2) or "").strip()
+        next_word = (m_voc.group(3) or "").lower()
+
     if not token or token in _COMMON_NON_NAME_WORDS or _ULTRON_WAKE_RE.search(token):
         return False
 
@@ -354,12 +448,28 @@ def _is_addressed_to_another_member(
             cand_norm = _normalize_intent_text(candidate)
             if not cand_norm:
                 continue
-            parts = cand_norm.split()
+            parts = [p for p in re.split(r"[\s_\-.]+", cand_norm) if p]
             for tok in (cand_norm, parts[0] if parts else ""):
                 if len(tok) >= 3 and tok not in _COMMON_NON_NAME_WORDS:
                     other_name_tokens.add(tok)
 
-    return token in other_name_tokens
+    if token not in other_name_tokens:
+        return False
+
+    if explicit_call:
+        return True
+    if punct:
+        # 'jarod, ven' o 'piero: pasa el link' -> vocativo directo; 'jarod?' solo si no responde a pregunta del bot
+        if any(ch in punct for ch in (",", ":", ";")):
+            return True
+        if allow_bare_name_answer and len(norm.split()) == 1:
+            return False
+        return True
+    if not next_word:
+        # Mensaje de una sola palabra con nombre de otro miembro (ej. 'jarod')
+        return not allow_bare_name_answer
+    # Sin prefijo de llamada ni coma, solo es vocativo si sigue una pista clara de 2da persona/imperativo
+    return next_word in _DIRECT_SECOND_PERSON_NEXT_WORDS
 
 
 def _is_within_proactive_hours(hour: int, start_hour: int, end_hour: int) -> bool:
@@ -504,6 +614,13 @@ class UltronBot(commands.Bot):
         self.vision_enabled = _env_flag("VISION_ENABLED", False)
         self.image_gen_enabled = _env_flag("IMAGE_GEN_ENABLED", False)
         self.voice_enabled = _env_flag("VOICE_ENABLED", True)
+        self.reactions_enabled = _env_flag("REACTIONS_ENABLED", True)
+        self.reaction_cooldown_seconds = max(
+            10, int(os.getenv("REACTION_COOLDOWN_SECONDS", "35") or 35)
+        )
+        self.reaction_max_per_10min = max(
+            1, int(os.getenv("REACTION_MAX_PER_10MIN", "8") or 8)
+        )
         self.smart_followup_enabled = _env_flag("SMART_FOLLOWUP_ENABLED", True)
         self.smart_followup_window_seconds = max(
             30, int(os.getenv("SMART_FOLLOWUP_WINDOW_SECONDS", "180") or 180)
@@ -552,6 +669,7 @@ class UltronBot(commands.Bot):
         self._channel_followup: dict[int, dict[str, Any]] = {}
         self._last_replied_user_msg: dict[tuple[int, int], tuple[str, float]] = {}
         self._last_bot_reply_user_id: dict[int, int] = {}
+        self._channel_reaction_times: dict[int, list[float]] = defaultdict(list)
         self.channel_locks: dict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self.background_tasks: set[asyncio.Task] = set()
         self._gaming_mode: bool = ollama_client.is_gaming_mode()
@@ -833,6 +951,141 @@ class UltronBot(commands.Bot):
                     await self.evolution.refresh_user_profiles(max_users=max_u, guild_id=guild_id)
             except Exception as exc:
                 logger.warning("Error en evolución automática: %s", exc)
+
+        self._track_task(_runner())
+
+    def set_image_gen_enabled(self, enabled: bool) -> bool:
+        self.image_gen_enabled = bool(enabled)
+        self.llm.default_image_gen_enabled = self.image_gen_enabled
+        if self.image_gen_enabled and self.image_gen is None:
+            from image_gen_service import ImageGenService
+
+            self.image_gen = ImageGenService()
+        return self.image_gen_enabled
+
+    def _can_react_in_channel(self, channel_id: int) -> bool:
+        now = time.monotonic()
+        recent = [ts for ts in self._channel_reaction_times[channel_id] if (now - ts) <= 600.0]
+        self._channel_reaction_times[channel_id] = recent
+        if len(recent) >= self.reaction_max_per_10min:
+            return False
+        if recent and (now - recent[-1]) < self.reaction_cooldown_seconds:
+            return False
+        return True
+
+    @staticmethod
+    def _resolve_discord_reaction_emoji(
+        emoji_spec: str,
+        guild: discord.Guild | None,
+    ) -> discord.Emoji | str | None:
+        raw = (emoji_spec or "").strip()
+        if not raw:
+            return None
+        # Emoji personalizado de Discord en formato :nombre: o <:nombre:id>
+        m_custom = re.match(r"^(?:<a?:|:)([A-Za-z0-9_]{2,32})(?::\d+>|:)$", raw)
+        if m_custom and guild is not None:
+            target_low = m_custom.group(1).lower()
+            for em in guild.emojis or ():
+                if getattr(em, "available", True) and em.name.lower() == target_low:
+                    return em
+            return None
+        # Emoji Unicode estándar (sin texto alfanumérico ASCII)
+        if re.search(r"[A-Za-z0-9]", raw):
+            return None
+        tok = raw.split()[0]
+        return tok if 1 <= len(tok) <= 6 else None
+
+    def schedule_contextual_reaction(
+        self,
+        *,
+        message: discord.Message,
+        cleaned_content: str,
+        has_media: bool = False,
+        addressed_directly: bool = False,
+    ) -> None:
+        """Evalúa selectivamente en segundo plano si un mensaje amerita 1 reacción emoji contextual."""
+        if not self.reactions_enabled:
+            return
+        gaming_now = ollama_client.is_gaming_mode()
+        policy = ollama_client.get_gaming_memory_policy()
+        if (
+            (gaming_now and policy == "defer")
+            or self._server_ingestion_active
+            or self.memory.is_global_ingestion_busy()
+            or (self.image_gen is not None and self.image_gen.is_busy())
+        ):
+            return
+
+        channel_id = message.channel.id
+        if not self._can_react_in_channel(channel_id):
+            return
+
+        txt = (cleaned_content or "").strip()
+        if not has_media:
+            if len(txt) < 5 or _REACTION_SKIP_RE.match(txt) or re.fullmatch(r"https?://\S+", txt):
+                return
+
+        # Filtro rápido de selectividad (nunca evalúa mensajes planos/neutros para evitar spam y carga)
+        high_signal = bool(
+            has_media
+            or _REACTION_HIGH_SIGNAL_RE.search(txt)
+            or (len(txt) >= 10 and sum(1 for c in txt if c.isupper()) >= max(6, int(len(txt) * 0.55)))
+        )
+        if high_signal:
+            pass_prob = 0.60 if not addressed_directly else 0.45
+        elif addressed_directly and len(txt) >= 16:
+            pass_prob = 0.28
+        elif len(txt) >= 28 and ("!" in txt or "?" in txt):
+            pass_prob = 0.18
+        else:
+            return
+
+        if random.random() > pass_prob:
+            return
+
+        async def _runner() -> None:
+            if not self.reactions_enabled or not self._can_react_in_channel(channel_id):
+                return
+            try:
+                recent_msgs = await asyncio.to_thread(database.get_recent_messages, channel_id, 5)
+                prior_msgs = [
+                    m for m in recent_msgs if m.get("discord_message_id") != message.id
+                ][-4:]
+                custom_names: list[str] = []
+                if message.guild is not None:
+                    avail = [e for e in (message.guild.emojis or ()) if getattr(e, "available", True)]
+                    if avail:
+                        sample_em = random.sample(avail, min(12, len(avail)))
+                        custom_names = [f":{e.name}:" for e in sample_em]
+                decision = await self.llm.choose_contextual_reaction(
+                    author_name=message.author.display_name,
+                    message_content=txt or "[Imagen/Media adjunta]",
+                    recent_messages=prior_msgs,
+                    custom_emojis=custom_names,
+                    has_media=has_media,
+                )
+                if not decision.get("react") or not decision.get("emoji"):
+                    return
+                if not self._can_react_in_channel(channel_id):
+                    return
+                resolved = self._resolve_discord_reaction_emoji(
+                    str(decision["emoji"]), message.guild
+                )
+                if resolved is None:
+                    return
+                await message.add_reaction(resolved)
+                self._channel_reaction_times[channel_id].append(time.monotonic())
+                logger.info(
+                    "[Reacción contextual #%s] %s -> %s (%s)",
+                    getattr(message.channel, "name", channel_id),
+                    message.author.display_name,
+                    resolved,
+                    decision.get("reason", ""),
+                )
+            except (discord.HTTPException, discord.Forbidden):
+                return
+            except Exception as exc:
+                logger.debug("Error en reacción contextual: %s", exc)
 
         self._track_task(_runner())
 
@@ -1482,9 +1735,10 @@ async def _build_estado_text(channel_id: int, guild_id: int | None) -> str:
         f"- Ejemplos (`training_examples`): `{stats['training_examples_count']}` | Perfiles: `{stats['user_profiles_count']}`\n"
         f"- Personalidad v`{stats['personality_version']}` (ánimo: _{stats['current_mood']}_, pensamientos: `{stats['thoughts_count']}`)\n"
         f"- Visión: `{'ON (' + bot.vision.model + ')' if bot.vision is not None else 'OFF'}` | "
-        f"Imagen: `{'ON (' + bot.image_gen.model_id + ')' if bot.image_gen is not None else 'OFF'}` | "
+        f"Imagen: `{'ON (' + bot.image_gen.model_id + ')' if (bot.image_gen_enabled and bot.image_gen is not None) else 'OFF'}` | "
         f"Voz: **{voice_label}** (`{voice_mode}`)\n"
-        f"- Seguimiento inteligente: `{'ON (' + str(bot.smart_followup_window_seconds) + 's)' if bot.smart_followup_enabled else 'OFF'}` | "
+        f"- Reacciones contextuales: `{'ON (cooldown ' + str(bot.reaction_cooldown_seconds) + 's)' if bot.reactions_enabled else 'OFF'}` | "
+        f"Seguimiento inteligente: `{'ON (' + str(bot.smart_followup_window_seconds) + 's)' if bot.smart_followup_enabled else 'OFF'}` | "
         f"Presence Intent: `{'ON' if bot.intents.presences else 'OFF'}`"
     )
 
@@ -2002,6 +2256,65 @@ async def handle_natural_intent(
             await _reply(f"Anotado para **{target_name}** (recuerdo `#{fact_id}` y en mi red): _{fact}_")
         return True
 
+    if kind == "link_same_person":
+        guild_id = guild.id if guild else None
+        g_members = list(guild.members) if guild else None
+        name_a = str(intent_data.get("name_a") or "").strip()
+        name_b = str(intent_data.get("name_b") or "").strip()
+        res_a = (
+            await asyncio.to_thread(bot.kg.resolve_single_user, guild_id, name_a, g_members)
+            if name_a
+            else None
+        )
+        res_b = (
+            await asyncio.to_thread(bot.kg.resolve_single_user, guild_id, name_b, g_members)
+            if name_b
+            else None
+        )
+        if res_a is not None and res_b is None and name_b:
+            t_uid = int(res_a["discord_user_id"])
+            t_name = str(res_a.get("display_name") or res_a.get("username") or name_a)
+            await asyncio.to_thread(database.upsert_kg_node, guild_id, t_name, "person", t_uid, None, [name_b])
+            await asyncio.to_thread(database.add_user_alias, guild_id, t_uid, name_b, "real_name", "manual", 0.98)
+            bot.kg.invalidate_cache(guild_id)
+            await _reply(f"Listo: enlazado **{name_b}** como la misma persona que **{t_name}** en identidades.")
+            return True
+        if res_b is not None and res_a is None and name_a:
+            t_uid = int(res_b["discord_user_id"])
+            t_name = str(res_b.get("display_name") or res_b.get("username") or name_b)
+            await asyncio.to_thread(database.upsert_kg_node, guild_id, t_name, "person", t_uid, None, [name_a])
+            await asyncio.to_thread(database.add_user_alias, guild_id, t_uid, name_a, "real_name", "manual", 0.98)
+            bot.kg.invalidate_cache(guild_id)
+            await _reply(f"Listo: enlazado **{name_a}** como la misma persona que **{t_name}** en identidades.")
+            return True
+        if res_a is not None and res_b is not None:
+            uid_a = int(res_a["discord_user_id"])
+            uid_b = int(res_b["discord_user_id"])
+            disp_a = str(res_a.get("display_name") or name_a)
+            disp_b = str(res_b.get("display_name") or name_b)
+            if uid_a == uid_b:
+                await _reply(f"Ya tenía registrado que **{name_a}** y **{name_b}** son la misma persona (**{disp_a}**).")
+            else:
+                await asyncio.to_thread(
+                    database.upsert_kg_edge,
+                    guild_id,
+                    disp_a,
+                    "misma_persona_que",
+                    disp_b,
+                    source_type="person",
+                    target_type="person",
+                    source_user_id=uid_a,
+                    target_user_id=uid_b,
+                    evidence=f"{name_a} y {name_b} son la misma persona",
+                    confidence=0.98,
+                    source="manual",
+                )
+                bot.kg.invalidate_cache(guild_id)
+                await _reply(f"Listo: enlacé las cuentas **{disp_a}** y **{disp_b}** como la misma persona en mi red.")
+            return True
+        await _reply(f"No encontré ni a `{name_a}` ni a `{name_b}` entre los miembros del servidor para enlazarlos.")
+        return True
+
     if kind == "link_identity":
         guild_id = guild.id if guild else None
         g_members = list(guild.members) if guild else None
@@ -2246,6 +2559,24 @@ async def handle_natural_intent(
             )
         else:
             await _reply(f"No tengo ninguna habilidad llamada `{sk_name}`.", speak_in_voice=from_voice)
+        return True
+
+    if kind == "toggle_reactions":
+        bot.reactions_enabled = bool(intent_data.get("enable"))
+        state_lbl = "activadas (selectivas según el contexto)" if bot.reactions_enabled else "desactivadas"
+        await _reply(f"Listo: reacciones contextuales **{state_lbl}**.", speak_in_voice=from_voice)
+        return True
+
+    if kind == "toggle_image_gen":
+        en_img = bot.set_image_gen_enabled(bool(intent_data.get("enable")))
+        if en_img and bot.image_gen is not None:
+            await _reply(
+                f"Listo: generación de imágenes **ACTIVADA** (`{bot.image_gen.model_id}`). "
+                "Ya puedes pedirme `ultron dibuja ...` o `!imagina ...`.",
+                speak_in_voice=from_voice,
+            )
+        else:
+            await _reply("Listo: generación de imágenes **desactivada**.", speak_in_voice=from_voice)
         return True
 
     return False
@@ -2620,6 +2951,12 @@ async def on_message(message: discord.Message) -> None:
                         message.guild,
                         message.author.id,
                         bot.user.id,
+                        allow_bare_name_answer=bool(
+                            has_active_followup
+                            and followup_state is not None
+                            and followup_state.get("same_user")
+                            and followup_state.get("bot_asked_question")
+                        ),
                     )
                 )
                 if addressed_to_other_human:
@@ -2751,7 +3088,7 @@ async def on_message(message: discord.Message) -> None:
                 effectively_addressed = addressed_directly or smart_addressed
                 img_gen_prompt = (
                     extract_image_gen_prompt(cleaned_content)
-                    if (addressed_directly or (bot.image_gen_enabled and mode == "always"))
+                    if (effectively_addressed or (bot.image_gen_enabled and mode == "always"))
                     else None
                 )
                 natural_intent = (
@@ -2815,41 +3152,53 @@ async def on_message(message: discord.Message) -> None:
                     natural_handled = False
 
                 if not natural_handled and img_gen_prompt:
-                    if bot.image_gen_enabled and bot.image_gen is not None:
+                    if bot.image_gen_enabled:
+                        if bot.image_gen is None:
+                            bot.set_image_gen_enabled(True)
                         async with message.channel.typing():
-                            png_bytes, en_prompt = await bot.image_gen.generate_image(
-                                img_gen_prompt,
-                                openai_client=bot.llm.client,
-                                chat_model=bot.llm.model,
-                            )
-                            file_obj = discord.File(
-                                io.BytesIO(png_bytes), filename="ultron_gen.png"
-                            )
-                            caption = f"Aquí tienes: **{img_gen_prompt}**"
-                            sent_msg = await message.reply(
-                                caption[:1950], file=file_obj, mention_author=False
-                            )
-                            await asyncio.to_thread(
-                                database.save_message,
-                                guild_id,
-                                message.channel.id,
-                                bot.user.id,
-                                bot.user.display_name,
-                                "assistant",
-                                f"[Imagen generada: {img_gen_prompt} ({en_prompt})]",
-                                sent_msg.id if sent_msg else None,
-                            )
-                            await asyncio.to_thread(
-                                database.touch_channel_bot_activity,
-                                message.channel.id,
-                                False,
-                            )
-                            bot.record_bot_turn(message.channel.id, message.author.id, "")
+                            try:
+                                png_bytes, en_prompt = await bot.image_gen.generate_image(
+                                    img_gen_prompt,
+                                    openai_client=bot.llm.client,
+                                    chat_model=bot.llm.model,
+                                )
+                                file_obj = discord.File(
+                                    io.BytesIO(png_bytes), filename="ultron_gen.png"
+                                )
+                                caption = f"Aquí tienes: **{img_gen_prompt}**"
+                                sent_msg = await message.reply(
+                                    caption[:1950], file=file_obj, mention_author=False
+                                )
+                                await asyncio.to_thread(
+                                    database.save_message,
+                                    guild_id,
+                                    message.channel.id,
+                                    bot.user.id,
+                                    bot.user.display_name,
+                                    "assistant",
+                                    f"[Imagen generada: {img_gen_prompt} ({en_prompt})]",
+                                    sent_msg.id if sent_msg else None,
+                                    reply_to_message_id=message.id,
+                                    parent_channel_id=parent_ch_id,
+                                    is_thread=is_thread_ch,
+                                )
+                                await asyncio.to_thread(
+                                    database.touch_channel_bot_activity,
+                                    message.channel.id,
+                                    False,
+                                )
+                                bot.record_bot_turn(message.channel.id, message.author.id, "")
+                            except Exception:
+                                logger.exception("Error generando imagen natural para '%s'", img_gen_prompt)
+                                await message.reply(
+                                    "Falló la generación de la imagen en GPU. Revisa la consola de `bot.py`.",
+                                    mention_author=False,
+                                )
                         natural_handled = True
                     elif addressed_directly:
                         disabled_msg = (
-                            "La generación de imágenes está deshabilitada por ahora (modo ligero sin imágenes). "
-                            "Puedes reactivarla en `.env` con `IMAGE_GEN_ENABLED=true`."
+                            "La generación de imágenes está deshabilitada por ahora. "
+                            "Actívala con `!imagenes on` o poniendo `IMAGE_GEN_ENABLED=true` en `.env`."
                         )
                         await send_chunked_reply(
                             message,
@@ -3008,6 +3357,15 @@ async def on_message(message: discord.Message) -> None:
                             _normalize_intent_text(cleaned_content),
                             time.monotonic(),
                         )
+
+        if not silence_requested and (addressed_directly or has_active_followup or (enabled and mode in ("always", "spontaneous", "listen"))):
+            has_any_media = bool(message.attachments or message.embeds)
+            bot.schedule_contextual_reaction(
+                message=message,
+                cleaned_content=cleaned_content,
+                has_media=has_any_media,
+                addressed_directly=addressed_directly,
+            )
 
         bot.schedule_fact_extraction(
             discord_user_id=message.author.id,
@@ -3657,6 +4015,45 @@ async def ver(ctx: commands.Context, *, pregunta: str = "") -> None:
                 reply,
                 sent.id if sent else None,
             )
+
+
+@bot.command(name="reacciones", aliases=["reaccion"])
+async def reacciones(ctx: commands.Context, estado: str = "estado") -> None:
+    """Activa, desactiva o muestra el estado de las reacciones contextuales con emojis."""
+    norm = estado.strip().lower()
+    if norm in ("on", "activar", "si", "sí", "1", "true", "enabled"):
+        bot.reactions_enabled = True
+        await ctx.send(
+            f"Reacciones contextuales **ACTIVADAS** (selectivas según el contexto, cooldown `{bot.reaction_cooldown_seconds}s`, máx `{bot.reaction_max_per_10min}` cada 10 min)."
+        )
+    elif norm in ("off", "desactivar", "no", "0", "false", "disabled"):
+        bot.reactions_enabled = False
+        await ctx.send("Reacciones contextuales **desactivadas**.")
+    else:
+        st = "ON" if bot.reactions_enabled else "OFF"
+        await ctx.send(
+            f"Reacciones contextuales: **{st}** (cooldown `{bot.reaction_cooldown_seconds}s`, máx `{bot.reaction_max_per_10min}` cada 10 min). Usa `!reacciones on` o `!reacciones off`."
+        )
+
+
+@bot.command(name="imagenes", aliases=["imágenes"])
+async def imagenes(ctx: commands.Context, estado: str = "estado") -> None:
+    """Activa, desactiva o muestra el estado de la generación local de imágenes (SDXL-Turbo)."""
+    norm = estado.strip().lower()
+    if norm in ("on", "activar", "si", "sí", "1", "true", "enabled"):
+        bot.set_image_gen_enabled(True)
+        model_lbl = bot.image_gen.model_id if bot.image_gen is not None else "stabilityai/sdxl-turbo"
+        await ctx.send(
+            f"Generación de imágenes **ACTIVADA** (`{model_lbl}`). Usa `!imagina <descripción>` o `ultron dibuja <descripción>`."
+        )
+    elif norm in ("off", "desactivar", "no", "0", "false", "disabled"):
+        bot.set_image_gen_enabled(False)
+        await ctx.send("Generación de imágenes **desactivada**.")
+    else:
+        st = f"ON ({bot.image_gen.model_id})" if (bot.image_gen_enabled and bot.image_gen is not None) else "OFF"
+        await ctx.send(
+            f"Generación de imágenes: **{st}**. Usa `!imagenes on`, `!imagenes off`, `!imagina <prompt>` o `ultron dibuja <prompt>`."
+        )
 
 
 @bot.command(name="imagina", aliases=["generar", "dibuja", "imagen"])
@@ -4343,9 +4740,10 @@ async def ayuda(ctx: commands.Context) -> None:
         "**Rendimiento y Modo Juego (3 procesos: Captura PG / BGE-M3 / Qwen):**\n"
         "- `!modo_juego [on|off|throttle|defer|normal|auto on|auto off|estado]` / `ultron modo juego` — Separa prioridades y límites para `BGE-M3` y `Qwen` manteniendo captura, voz, presencia y seguimiento activos\n"
         f"- Modelos activos por defecto: `{bot.llm.model}` (chat/visión) + `{bot.memory.embed_model}` (embeddings)\n\n"
-        "**Visión, imágenes e internet:**\n"
+        "**Visión, imágenes, reacciones e internet:**\n"
         "- `!ver [pregunta]` — Analiza imágenes adjuntas o respondidas (si `VISION_ENABLED=true`)\n"
-        "- `!imagina <prompt>` — Genera una imagen local en RTX 5060 Ti (si `IMAGE_GEN_ENABLED=true`)\n"
+        "- `!imagina <prompt>` / `ultron dibuja <prompt>` / `!imagenes [on|off]` — Genera imágenes locales en RTX 5060 Ti con SDXL-Turbo\n"
+        "- `!reacciones [on|off|estado]` / `ultron activa tus reacciones` — Reacciones selectivas con emojis según el contexto\n"
         "- `!buscar <consulta>` / `!leer_web <url>` — Investiga en internet a fondo y guarda/enriquece lo aprendido en BD (además auto-verifica si no está seguro)\n"
         "- `!conocimiento [consulta]` / `!olvidar_web <id>` — Lista, busca u olvida el conocimiento web guardado en PostgreSQL\n\n"
         "**Auto-extensión propia (tablas `ultron_ext_*` y `dynamic_skills/` en sandbox):**\n"
